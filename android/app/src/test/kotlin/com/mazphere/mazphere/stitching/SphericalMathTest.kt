@@ -116,4 +116,43 @@ class SphericalMathTest {
         assertEquals(180.0, fullMetrics.verticalCoverageDeg, 0.1)
         assertEquals(0.0, fullMetrics.missingAreaRatio, 0.001)
     }
+
+    @Test
+    fun sphericalAngularSeparationAndComponentCount_areAccurate() {
+        // Wraparound 355° to 5° must equal 10°, not 350°.
+        val sep = SphericalMath.sphericalAngularSeparationDeg(355.0, 0.0, 5.0, 0.0)
+        assertEquals(10.0, sep, 1e-4)
+
+        val rot = SphericalMath.yawRotation(24.0)
+        assertEquals(24.0, SphericalMath.rotationAngleDeg(rot), 1e-4)
+
+        // Two disconnected clusters (0-1) and (2-3) => 2 components, largest size 2.
+        val f = SphericalMath.focalLengthFromFov(400, 54.0)
+        val k = SphericalMath.intrinsics(f, 200.0, 150.0)
+        val kInv = SphericalMath.intrinsicsInv(f, 200.0, 150.0)
+        val hStep = k * SphericalMath.yawRotation(20.0) * kInv
+        val src = listOf(
+            SphericalMath.Point2D(100.0, 80.0),
+            SphericalMath.Point2D(300.0, 80.0),
+            SphericalMath.Point2D(100.0, 220.0),
+            SphericalMath.Point2D(300.0, 220.0)
+        )
+        val dst = src.map {
+            val v = hStep.mulVec(it.x, it.y, 1.0)
+            SphericalMath.Point2D(v[0] / v[2], v[1] / v[2])
+        }
+        val solved = SphericalMath.solveGlobalRotations(
+            frameCount = 4,
+            frameWidth = 400,
+            frameHeight = 300,
+            priorHorizontalFovDeg = 54.0,
+            edges = listOf(
+                SphericalMath.MatchEdge(0, 1, hStep, 20, 1.0, src, dst),
+                SphericalMath.MatchEdge(2, 3, hStep, 18, 1.0, src, dst)
+            )
+        )
+        assertEquals(2, solved.connectedComponentCount)
+        assertEquals(2, solved.alignedIndices.size)
+        assertEquals(2, solved.failedIndices.size)
+    }
 }

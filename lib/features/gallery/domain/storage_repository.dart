@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import '../../../core/models/capture_models.dart';
+import '../../../core/models/capture_profile.dart';
 import '../../../core/models/panorama_models.dart';
 
 /// Storage usage snapshot for local MAZPHERE media.
@@ -28,7 +29,10 @@ class StorageSummary {
 abstract class StorageRepository {
   Future<void> initialize();
 
-  Future<CaptureSession> createSession(CaptureMode mode);
+  Future<CaptureSession> createSession(
+    CaptureMode mode, {
+    CaptureEnvironmentProfile profile = CaptureEnvironmentProfile.largeIndoor,
+  });
 
   /// Copies a temporary camera capture into immutable session raw storage.
   /// Never overwrites existing original frames.
@@ -45,6 +49,12 @@ abstract class StorageRepository {
     CaptureRow row = CaptureRow.equator,
     double horizontalFovDeg = 54.0,
     double verticalFovDeg = 68.0,
+    String cameraOrientation = 'portrait',
+    String fovSource = 'documented_fallback_54x68',
+    bool exposureLocked = false,
+    double? meanLuminance,
+    Map<String, dynamic> exposureInfo = const <String, dynamic>{},
+    double angularVelocityDegPerSec = 0.0,
   });
 
   /// Removes a captured frame when the user explicitly requests deletion/recapture.

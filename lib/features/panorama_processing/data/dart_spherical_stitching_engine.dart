@@ -7,6 +7,7 @@ import 'package:image/image.dart' as img;
 import '../../../core/constants/app_constants.dart';
 import '../../../core/models/panorama_models.dart';
 import '../../../core/utils/image_validation_utils.dart';
+import '../../../core/utils/orientation_math.dart';
 import '../domain/panorama_stitching_engine.dart';
 import '../domain/stitching_models.dart';
 
@@ -149,48 +150,85 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
     );
 
     final edges = <_MatchEdge>[];
+    final rawPairRecords = <_RawDartPairDiag>[];
     var pairsTested = 0;
     final rng = math.Random(42);
     final n = loaded.length;
+    final priorFov = framesMeta.first.horizontalFovDeg;
 
     for (var i = 0; i < n; i++) {
       for (var j = i + 1; j < n; j++) {
-        // Test all pairs for <=16 frames; for larger multi-row sessions test local & cross-row strides.
-        if (n > 16) {
-          final dist = math.min((j - i).abs(), n - (j - i).abs());
-          if (dist > 3 && dist != 6 && dist != 12) continue;
+        final fA = framesMeta[loaded[i].originalIndex];
+        final fB = framesMeta[loaded[j].originalIndex];
+        final imuSep = OrientationMath.sphericalAngularDistanceDeg(
+          yaw1Deg: fA.yawDeg,
+          pitch1Deg: fA.pitchDeg,
+          yaw2Deg: fB.yawDeg,
+          pitch2Deg: fB.pitchDeg,
+        );
+        final seqDist = math.min((j - i).abs(), n - (j - i).abs());
+        // For <=18 frames test all pairs; for larger dense multi-row sessions test
+        // sequential, wraparound, and IMU-proximate neighbors.
+        if (n > 18 && seqDist > 2 && imuSep > math.max(65.0, priorFov * 1.25)) {
+          continue;
         }
         pairsTested++;
         final matches = _matchDescriptors(features[i], features[j]);
-        if (matches.length < 8) continue;
+        var accepted = false;
+        var inlierCount = 0;
+        var inlierRatio = 0.0;
 
-        final ransac = _findHomographyRansac(
-          matches: matches,
-          srcFeatures: features[i],
-          dstFeatures: features[j],
-          thresholdPx: 4.5,
-          iterations: 500,
-          rng: rng,
-        );
-        if (ransac == null) continue;
-        final inlierRatio = ransac.inlierCount / matches.length;
-        final passes =
-            (ransac.inlierCount >= 8 && inlierRatio >= 0.25) ||
-                ransac.inlierCount >= 14;
-        if (passes &&
-            _isHomographyWellConditioned(
-              ransac.homography,
-              loaded[i].image.width,
-              loaded[i].image.height,
-            )) {
-          edges.add(
-            _MatchEdge(
-              from: i,
-              to: j,
-              homography: ransac.homography,
-              inlierCount: ransac.inlierCount,
-              srcInliers: ransac.srcInliers,
-              dstInliers: ransac.dstInliers,
+        if (matches.length >= 8) {
+          final ransac = _findHomographyRansac(
+            matches: matches,
+            srcFeatures: features[i],
+            dstFeatures: features[j],
+            thresholdPx: 4.5,
+            iterations: 500,
+            rng: rng,
+          );
+          if (ransac != null) {
+            inlierCount = ransac.inlierCount;
+            inlierRatio = ransac.inlierCount / matches.length;
+            final passes =
+                (ransac.inlierCount >= 8 && inlierRatio >= 0.25) ||
+                    ransac.inlierCount >= 14;
+            if (passes &&
+                _isHomographyWellConditioned(
+                  ransac.homography,
+                  loaded[i].image.width,
+                  loaded[i].image.height,
+                )) {
+              accepted = true;
+              edges.add(
+                _MatchEdge(
+                  from: i,
+                  to: j,
+                  homography: ransac.homography,
+                  inlierCount: ransac.inlierCount,
+                  srcInliers: ransac.srcInliers,
+                  dstInliers: ransac.dstInliers,
+                ),
+              );
+            }
+          }
+        }
+
+        final isAdjacent = seqDist == 1 || imuSep <= priorFov * 0.85;
+        if (isAdjacent || accepted) {
+          rawPairRecords.add(
+            _RawDartPairDiag(
+              origA: loaded[i].originalIndex,
+              origB: loaded[j].originalIndex,
+              localA: i,
+              localB: j,
+              featuresA: features[i].length,
+              featuresB: features[j].length,
+              descriptorMatches: matches.length,
+              ransacInliers: inlierCount,
+              inlierRatio: inlierRatio,
+              imuAngularSepDeg: imuSep,
+              homographyAccepted: accepted,
             ),
           );
         }
@@ -206,9 +244,9 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
       ),
     );
 
-    final priorFov = framesMeta.first.horizontalFovDeg;
     final refW = loaded.first.image.width;
     final refH = loaded.first.image.height;
+    final maxAllowedErrPx = math.max(refW, refH) * 0.045;
 
     final solved = _solveGlobalRotations(
       frameCount: loaded.length,
@@ -217,6 +255,77 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
       priorHorizontalFovDeg: priorFov,
       edges: edges,
     );
+
+    final pairDiagnostics = rawPairRecords.map((rec) {
+      final key = '${math.min(rec.localA, rec.localB)}_${math.max(rec.localA, rec.localB)}';
+      final errPx = solved.edgeReprojErrors[key];
+      final visDeg = solved.edgeAnglesDeg[key];
+      final rotAccepted = rec.homographyAccepted &&
+          errPx != null &&
+          errPx.isFinite &&
+          errPx <= maxAllowedErrPx;
+
+      final orientMismatch = rotAccepted &&
+          visDeg != null &&
+          (visDeg - rec.imuAngularSepDeg).abs() > 22.0;
+
+      late final OverlapDiagnosticCategory category;
+      late final String note;
+      if (rotAccepted && orientMismatch) {
+        category = OverlapDiagnosticCategory.incorrectOrientationEstimate;
+        note =
+            'Visual alignment passed (${visDeg.toStringAsFixed(1)}°) but disagreed with IMU (${rec.imuAngularSepDeg.toStringAsFixed(1)}°).';
+      } else if (rotAccepted) {
+        category = OverlapDiagnosticCategory.aligned;
+        note =
+            'Aligned (${rec.ransacInliers} inliers, ${(rec.inlierRatio * 100).round()}% ratio, err ${errPx.toStringAsFixed(1)} px).';
+      } else if (rec.featuresA < 40 || rec.featuresB < 40) {
+        category = OverlapDiagnosticCategory.insufficientTexture;
+        note =
+            'Low visual feature density (${rec.featuresA} / ${rec.featuresB} keypoints).';
+      } else if (rec.homographyAccepted && errPx != null && errPx > maxAllowedErrPx) {
+        category = OverlapDiagnosticCategory.excessiveParallax;
+        note =
+            'Homography matched (${rec.ransacInliers} inliers) but violated pure 3D rotation (err ${errPx.toStringAsFixed(1)} px > ${maxAllowedErrPx.toStringAsFixed(1)} px), indicating close-range parallax.';
+      } else if (rec.descriptorMatches >= 14 && rec.inlierRatio < 0.25) {
+        category = OverlapDiagnosticCategory.excessiveParallax;
+        note =
+            'Found ${rec.descriptorMatches} raw matches but only ${(rec.inlierRatio * 100).round()}% RANSAC inliers — parallax or moving objects.';
+      } else if (rec.imuAngularSepDeg > priorFov * 0.82) {
+        category = OverlapDiagnosticCategory.insufficientAngularOverlap;
+        note =
+            'Angular separation (${rec.imuAngularSepDeg.toStringAsFixed(1)}°) exceeds reliable overlap for ${priorFov.toStringAsFixed(0)}° HFOV.';
+      } else {
+        category = OverlapDiagnosticCategory.featureMatchingFailed;
+        note =
+            'Only ${rec.descriptorMatches} matches / ${rec.ransacInliers} inliers passed verification.';
+      }
+
+      final confidence = !rotAccepted
+          ? 0.0
+          : (0.45 * (rec.ransacInliers / 35.0).clamp(0.0, 1.0) +
+                  0.30 * rec.inlierRatio.clamp(0.0, 1.0) +
+                  0.25 * (1.0 - (errPx / maxAllowedErrPx)).clamp(0.0, 1.0))
+              .clamp(0.0, 1.0);
+
+      return PairOverlapDiagnostic(
+        frameIndexA: rec.origA,
+        frameIndexB: rec.origB,
+        detectorUsed: 'Harris+RGBPatch',
+        featuresA: rec.featuresA,
+        featuresB: rec.featuresB,
+        descriptorMatches: rec.descriptorMatches,
+        ransacInliers: rec.ransacInliers,
+        inlierRatio: rec.inlierRatio,
+        imuAngularSeparationDeg: rec.imuAngularSepDeg,
+        visualAngularSeparationDeg: visDeg,
+        estimatedOverlapConfidence: confidence,
+        reprojectionErrorPx: errPx,
+        aligned: rotAccepted,
+        category: category,
+        note: note,
+      );
+    }).toList();
 
     if (solved.alignedIndices.length < 2) {
       return _fail(
@@ -227,9 +336,13 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
         sourceCount: framesMeta.length,
         failedIndices: List<int>.generate(framesMeta.length, (i) => i),
         durationMs: sw.elapsedMilliseconds,
+        connectedComponentCount: solved.connectedComponentCount,
+        pairDiagnostics: pairDiagnostics,
         diagnostics: {
           'pairsTested': pairsTested,
           'verifiedEdges': edges.length,
+          'connectedComponentCount': solved.connectedComponentCount,
+          'pairDiagnostics': pairDiagnostics.map((d) => d.toJson()).toList(),
           'loadErrors': loadErrors,
         },
       );
@@ -325,11 +438,14 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
       missingAreaRatio: rendered.missingAreaRatio,
       wraparoundChecked: rendered.wraparoundChecked,
       wraparoundMeanEdgeDiff: rendered.wraparoundMeanEdgeDiff,
+      connectedComponentCount: solved.connectedComponentCount,
+      pairDiagnostics: pairDiagnostics,
       diagnostics: {
         'pairsTested': pairsTested,
         'verifiedMatchEdges': edges.length,
         'meanReprojectionErrorPx': solved.meanReprojectionErrorPx,
         'loopClosureApplied': solved.loopClosureApplied,
+        'connectedComponentCount': solved.connectedComponentCount,
         'loadErrors': loadErrors,
       },
     );
@@ -342,6 +458,8 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
     required int sourceCount,
     List<int> failedIndices = const [],
     required int durationMs,
+    int connectedComponentCount = 0,
+    List<PairOverlapDiagnostic> pairDiagnostics = const [],
     Map<String, dynamic> diagnostics = const {},
   }) {
     return RawStitchOutput(
@@ -351,6 +469,8 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
       alignedFrameCount: 0,
       failedFrameIndices: failedIndices,
       processingDurationMs: durationMs,
+      connectedComponentCount: connectedComponentCount,
+      pairDiagnostics: pairDiagnostics,
       errorCode: code,
       errorStage: stage,
       errorMessage: message,
@@ -866,11 +986,18 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
     final kBestInv = _intrinsicsInv(bestF, cx, cy);
     final maxAllowedErr = math.max(frameWidth, frameHeight) * 0.045;
     final validEdges = <_RotEdge>[];
+    final edgeReprojMap = <String, double>{};
+    final edgeAngleMap = <String, double>{};
     for (final e in edges) {
       final relR = _projectToSO3(kBestInv * e.homography * kBest);
       final err = _rotationalReprojErr(
         relR, bestF, cx, cy, e.srcInliers, e.dstInliers,
       );
+      final key = '${math.min(e.from, e.to)}_${math.max(e.from, e.to)}';
+      edgeReprojMap[key] = err;
+      final w = _logSO3(relR);
+      edgeAngleMap[key] =
+          math.sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) * 180.0 / math.pi;
       if (err.isFinite && err <= maxAllowedErr) {
         validEdges.add(_RotEdge(e.from, e.to, relR, e.inlierCount, err));
       }
@@ -884,6 +1011,9 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
         failedIndices: List<int>.generate(frameCount, (i) => i),
         meanReprojectionErrorPx: double.infinity,
         loopClosureApplied: false,
+        connectedComponentCount: frameCount,
+        edgeReprojErrors: edgeReprojMap,
+        edgeAnglesDeg: edgeAngleMap,
       );
     }
 
@@ -895,11 +1025,13 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
           );
     }
 
-    // Largest connected component.
+    // Largest connected component + total component count.
     final visited = <int>{};
     var largestComp = <int>[];
-    for (final node in adj.keys) {
+    var componentCount = 0;
+    for (var node = 0; node < frameCount; node++) {
       if (!visited.add(node)) continue;
+      componentCount++;
       final comp = <int>[];
       final queue = <int>[node];
       while (queue.isNotEmpty) {
@@ -922,6 +1054,9 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
         failedIndices: List<int>.generate(frameCount, (i) => i),
         meanReprojectionErrorPx: double.infinity,
         loopClosureApplied: false,
+        connectedComponentCount: componentCount,
+        edgeReprojErrors: edgeReprojMap,
+        edgeAnglesDeg: edgeAngleMap,
       );
     }
 
@@ -1010,6 +1145,9 @@ class DartSphericalStitchingEngine implements PanoramaStitchingEngine {
       failedIndices: failed,
       meanReprojectionErrorPx: meanErr,
       loopClosureApplied: hasCycles,
+      connectedComponentCount: componentCount,
+      edgeReprojErrors: edgeReprojMap,
+      edgeAnglesDeg: edgeAngleMap,
     );
   }
 
@@ -1414,6 +1552,34 @@ class _RotEdge {
   final double errPx;
 }
 
+class _RawDartPairDiag {
+  const _RawDartPairDiag({
+    required this.origA,
+    required this.origB,
+    required this.localA,
+    required this.localB,
+    required this.featuresA,
+    required this.featuresB,
+    required this.descriptorMatches,
+    required this.ransacInliers,
+    required this.inlierRatio,
+    required this.imuAngularSepDeg,
+    required this.homographyAccepted,
+  });
+
+  final int origA;
+  final int origB;
+  final int localA;
+  final int localB;
+  final int featuresA;
+  final int featuresB;
+  final int descriptorMatches;
+  final int ransacInliers;
+  final double inlierRatio;
+  final double imuAngularSepDeg;
+  final bool homographyAccepted;
+}
+
 class _SolvedAlignment {
   const _SolvedAlignment({
     required this.focalLengthPx,
@@ -1422,6 +1588,9 @@ class _SolvedAlignment {
     required this.failedIndices,
     required this.meanReprojectionErrorPx,
     required this.loopClosureApplied,
+    this.connectedComponentCount = 1,
+    this.edgeReprojErrors = const {},
+    this.edgeAnglesDeg = const {},
   });
 
   final double focalLengthPx;
@@ -1430,6 +1599,9 @@ class _SolvedAlignment {
   final List<int> failedIndices;
   final double meanReprojectionErrorPx;
   final bool loopClosureApplied;
+  final int connectedComponentCount;
+  final Map<String, double> edgeReprojErrors;
+  final Map<String, double> edgeAnglesDeg;
 }
 
 class _RenderedEquirectangular {

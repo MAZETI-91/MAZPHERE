@@ -23,7 +23,7 @@ class AndroidOpenCvStitchingEngine implements PanoramaStitchingEngine {
   final EventChannel _progressChannel;
 
   @override
-  String get engineId => 'android_opencv_4.12_spherical_v1';
+  String get engineId => 'android_opencv_4.12_spherical_v2';
 
   @override
   Future<bool> isAvailable() async {
@@ -74,6 +74,9 @@ class AndroidOpenCvStitchingEngine implements PanoramaStitchingEngine {
         'stitchPanorama',
         <String, dynamic>{
           'imagePaths': request.session.frames.map((f) => f.filePath).toList(),
+          'frameYawsDeg': request.session.frames.map((f) => f.yawDeg).toList(),
+          'framePitchesDeg':
+              request.session.frames.map((f) => f.pitchDeg).toList(),
           'equirectangularOutputPath': request.equirectangularOutputPath,
           'croppedOutputPath': request.croppedOutputPath,
           'equirectangularWidth': request.equirectangularWidth,
@@ -102,6 +105,21 @@ class AndroidOpenCvStitchingEngine implements PanoramaStitchingEngine {
       final status = StitchingStatus.fromName(
         response['status']?.toString() ?? 'failed',
       );
+      final rawDiags = Map<String, dynamic>.from(
+        response['diagnostics'] as Map? ?? const {},
+      );
+      final rawPairsList = (response['pairDiagnostics'] as List<dynamic>?) ??
+          (rawDiags['pairDiagnostics'] as List<dynamic>?) ??
+          const [];
+      final parsedPairs = rawPairsList
+          .whereType<Map>()
+          .map(
+            (m) => PairOverlapDiagnostic.fromJson(
+              Map<String, dynamic>.from(m),
+            ),
+          )
+          .toList();
+
       return RawStitchOutput(
         status: status,
         engineUsed: response['engineUsed']?.toString() ?? engineId,
@@ -132,12 +150,15 @@ class AndroidOpenCvStitchingEngine implements PanoramaStitchingEngine {
         wraparoundChecked: response['wraparoundChecked'] as bool? ?? false,
         wraparoundMeanEdgeDiff:
             (response['wraparoundMeanEdgeDiff'] as num?)?.toDouble() ?? 255.0,
+        connectedComponentCount:
+            (response['connectedComponentCount'] as num?)?.toInt() ??
+                (rawDiags['connectedComponentCount'] as num?)?.toInt() ??
+                1,
+        pairDiagnostics: parsedPairs,
         errorCode: response['errorCode']?.toString(),
         errorStage: response['errorStage']?.toString(),
         errorMessage: response['errorMessage']?.toString(),
-        diagnostics: Map<String, dynamic>.from(
-          response['diagnostics'] as Map? ?? const {},
-        ),
+        diagnostics: rawDiags,
       );
     } on PlatformException catch (e) {
       return RawStitchOutput(

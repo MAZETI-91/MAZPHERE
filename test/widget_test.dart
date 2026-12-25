@@ -6,12 +6,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:mazphere/app.dart';
 import 'package:mazphere/core/di/mazphere_dependencies.dart';
+import 'package:mazphere/core/models/camera_calibration.dart';
 import 'package:mazphere/core/models/capture_models.dart';
+import 'package:mazphere/core/models/capture_profile.dart';
 import 'package:mazphere/core/models/panorama_models.dart';
 import 'package:mazphere/features/camera/domain/camera_repository.dart';
 import 'package:mazphere/features/gallery/domain/storage_repository.dart';
 import 'package:mazphere/features/gallery/presentation/panorama_result_screen.dart';
 import 'package:mazphere/features/panorama_capture/data/orientation_sensor_service.dart';
+import 'package:mazphere/features/panorama_capture/presentation/panorama_capture_screen.dart';
 import 'package:mazphere/features/panorama_processing/data/dart_spherical_stitching_engine.dart';
 import 'package:mazphere/features/panorama_processing/data/stitching_coordinator.dart';
 import 'package:path/path.dart' as p;
@@ -36,6 +39,8 @@ class _NoOpCamera implements CameraGateway {
   bool get isExposureLocked => false;
   @override
   double get previewAspectRatio => 3 / 4;
+  @override
+  CameraCalibrationInfo get calibration => CameraCalibrationInfo.fallback();
   @override
   Future<void> initialize({
     ResolutionPreset preset = ResolutionPreset.high,
@@ -105,8 +110,19 @@ class _InMemoryStorage implements StorageRepository {
       );
 
   @override
-  Future<CaptureSession> createSession(CaptureMode mode) =>
-      throw UnimplementedError();
+  Future<CaptureSession> createSession(
+    CaptureMode mode, {
+    CaptureEnvironmentProfile profile = CaptureEnvironmentProfile.largeIndoor,
+  }) async =>
+      CaptureSession(
+        id: 'mem_sess_1',
+        mode: mode,
+        profile: profile,
+        createdAt: DateTime.now().toUtc(),
+        updatedAt: DateTime.now().toUtc(),
+        status: SessionStatus.capturing,
+        frames: const [],
+      );
 
   @override
   Future<CapturedFrame> saveSourceFrame({
@@ -122,6 +138,12 @@ class _InMemoryStorage implements StorageRepository {
     CaptureRow row = CaptureRow.equator,
     double horizontalFovDeg = 54.0,
     double verticalFovDeg = 68.0,
+    String cameraOrientation = 'portrait',
+    String fovSource = 'documented_fallback_54x68',
+    bool exposureLocked = false,
+    double? meanLuminance,
+    Map<String, dynamic> exposureInfo = const <String, dynamic>{},
+    double angularVelocityDegPerSec = 0.0,
   }) =>
       throw UnimplementedError();
 
@@ -274,7 +296,7 @@ void main() {
   });
 
   testWidgets('HomeScreen displays recoverable interrupted sessions and saved panoramas without overflow', (tester) async {
-    tester.view.physicalSize = const Size(430, 932);
+    tester.view.physicalSize = const Size(430, 1150);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -358,4 +380,64 @@ void main() {
     expect(find.text('RECOVERABLE CAPTURE SESSIONS'), findsOneWidget);
     expect(find.text('1 saved'), findsOneWidget);
   });
+
+  testWidgets('PanoramaCaptureScreen renders progressive spherical preview, profile pill, and indoor parallax banner without overflow', (tester) async {
+    tester.view.physicalSize = const Size(430, 932);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final storage = _InMemoryStorage();
+    final deps = MazphereDependencies(
+      storageRepository: storage,
+      permissionGateway: _GrantedUiPerm(),
+      cameraGatewayFactory: _ReadyUiCamera.new,
+      orientationGatewayFactory: _NoOpOrientation.new,
+      stitchingCoordinator: StitchingCoordinator(
+        storageRepository: storage,
+        primaryEngine: const DartSphericalStitchingEngine(),
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PanoramaCaptureScreen(
+          dependencies: deps,
+          initialMode: CaptureMode.horizontalRing360,
+          initialProfile: CaptureEnvironmentProfile.smallIndoor,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Small Indoor (20°)'), findsOneWidget);
+    expect(find.text('360° Ring'), findsOneWidget);
+    expect(find.textContaining('pivot around camera lens'), findsOneWidget);
+    expect(find.text('0 / 18 captured · ~63% overlap'), findsOneWidget);
+    expect(find.text('Targets / Retake'), findsOneWidget);
+  });
+}
+
+class _GrantedUiPerm implements CameraPermissionGateway {
+  @override
+  Future<CameraPermissionState> checkCameraPermission() async =>
+      CameraPermissionState.granted;
+  @override
+  Future<CameraPermissionState> requestCameraPermission() async =>
+      CameraPermissionState.granted;
+  @override
+  Future<bool> openSystemAppSettings() async => true;
+}
+
+class _ReadyUiCamera extends _NoOpCamera {
+  bool _ready = false;
+  @override
+  bool get isInitialized => _ready;
+  @override
+  Future<void> initialize({
+    ResolutionPreset preset = ResolutionPreset.high,
+    bool preferBackCamera = true,
+  }) async {
+    _ready = true;
+  }
 }

@@ -90,7 +90,10 @@ object SphericalMath {
         val alignedIndices: List<Int>,
         val failedIndices: List<Int>,
         val meanReprojectionErrorPx: Double,
-        val loopClosureApplied: Boolean
+        val loopClosureApplied: Boolean,
+        val connectedComponentCount: Int = 0,
+        val edgeReprojectionErrors: Map<Pair<Int, Int>, Double> = emptyMap(),
+        val edgeRotationAnglesDeg: Map<Pair<Int, Int>, Double> = emptyMap()
     )
 
     data class CoverageMetrics(
@@ -399,12 +402,17 @@ object SphericalMath {
         val kBestInv = intrinsicsInv(bestF, cx, cy)
         val maxAllowedErrPx = max(frameWidth, frameHeight) * maxAllowedReprojRatio
         val validEdges = mutableListOf<RotationEdge>()
+        val edgeReprojMap = HashMap<Pair<Int, Int>, Double>()
+        val edgeAngleMap = HashMap<Pair<Int, Int>, Double>()
 
         for (edge in edges) {
             val relR = projectToSO3(kBestInv * edge.homography * kBest)
             val err = rotationalReprojectionError(
                 relR, bestF, cx, cy, edge.srcInliers, edge.dstInliers
             )
+            val key = min(edge.fromIndex, edge.toIndex) to max(edge.fromIndex, edge.toIndex)
+            edgeReprojMap[key] = err
+            edgeAngleMap[key] = rotationAngleDeg(relR)
             if (err.isFinite() && err <= maxAllowedErrPx) {
                 validEdges.add(
                     RotationEdge(
@@ -425,7 +433,10 @@ object SphericalMath {
                 alignedIndices = emptyList(),
                 failedIndices = (0 until frameCount).toList(),
                 meanReprojectionErrorPx = Double.POSITIVE_INFINITY,
-                loopClosureApplied = false
+                loopClosureApplied = false,
+                connectedComponentCount = frameCount,
+                edgeReprojectionErrors = edgeReprojMap,
+                edgeRotationAnglesDeg = edgeAngleMap
             )
         }
 
@@ -443,11 +454,13 @@ object SphericalMath {
             adj.getOrPut(e.toIndex) { mutableListOf() }.add(e.fromIndex to rev)
         }
 
-        // 4. Find largest connected component.
+        // 4. Find largest connected component and total component count (including isolated nodes).
         val visitedGlobal = HashSet<Int>()
         var largestComponent = emptyList<Int>()
-        for (node in adj.keys) {
+        var componentCount = 0
+        for (node in 0 until frameCount) {
             if (node in visitedGlobal) continue
+            componentCount++
             val comp = mutableListOf<Int>()
             val queue = ArrayDeque<Int>()
             queue.add(node)
@@ -471,7 +484,10 @@ object SphericalMath {
                 alignedIndices = emptyList(),
                 failedIndices = (0 until frameCount).toList(),
                 meanReprojectionErrorPx = Double.POSITIVE_INFINITY,
-                loopClosureApplied = false
+                loopClosureApplied = false,
+                connectedComponentCount = componentCount,
+                edgeReprojectionErrors = edgeReprojMap,
+                edgeRotationAnglesDeg = edgeAngleMap
             )
         }
 
@@ -560,8 +576,37 @@ object SphericalMath {
             alignedIndices = alignedSorted,
             failedIndices = failedSorted,
             meanReprojectionErrorPx = if (meanErr.isFinite()) meanErr else 0.0,
-            loopClosureApplied = hasCycles
+            loopClosureApplied = hasCycles,
+            connectedComponentCount = componentCount,
+            edgeReprojectionErrors = edgeReprojMap,
+            edgeRotationAnglesDeg = edgeAngleMap
         )
+    }
+
+    /** Returns the scalar 3D rotation angle (degrees) represented by rotation matrix [r]. */
+    fun rotationAngleDeg(r: Mat3): Double {
+        val w = logSO3(r)
+        val rad = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
+        return Math.toDegrees(rad)
+    }
+
+    /** Great-circle angular separation (degrees) between two (yaw, pitch) poses. */
+    fun sphericalAngularSeparationDeg(
+        yaw1Deg: Double,
+        pitch1Deg: Double,
+        yaw2Deg: Double,
+        pitch2Deg: Double
+    ): Double {
+        val y1 = Math.toRadians(yaw1Deg)
+        val p1 = Math.toRadians(pitch1Deg)
+        val y2 = Math.toRadians(yaw2Deg)
+        val p2 = Math.toRadians(pitch2Deg)
+        val dot = (
+            cos(p1) * sin(y1) * cos(p2) * sin(y2) +
+            sin(p1) * sin(p2) +
+            cos(p1) * cos(y1) * cos(p2) * cos(y2)
+        ).coerceIn(-1.0, 1.0)
+        return Math.toDegrees(acos(dot))
     }
 
     /**

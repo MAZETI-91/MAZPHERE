@@ -4,6 +4,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:mazphere/core/errors/app_failure.dart';
+import 'package:mazphere/core/models/camera_calibration.dart';
 import 'package:mazphere/features/camera/domain/camera_repository.dart';
 import 'package:mazphere/features/camera/presentation/camera_view_model.dart';
 import 'package:mazphere/features/gallery/data/local_storage_service.dart';
@@ -55,6 +56,9 @@ class _FakeCameraGateway implements CameraGateway {
 
   @override
   double get previewAspectRatio => 3 / 4;
+
+  @override
+  CameraCalibrationInfo get calibration => CameraCalibrationInfo.fallback();
 
   @override
   Future<void> initialize({

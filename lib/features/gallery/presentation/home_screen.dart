@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/di/mazphere_dependencies.dart';
 import '../../../core/models/capture_models.dart';
+import '../../../core/models/capture_profile.dart';
 import '../../../core/models/panorama_models.dart';
 import '../../../core/theme/mazphere_theme.dart';
 import '../../../shared/widgets/mazphere_widgets.dart';
@@ -26,6 +27,8 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   late final HomeController _controller;
+  CaptureEnvironmentProfile _selectedProfile =
+      CaptureEnvironmentProfile.smallIndoor;
 
   @override
   void initState() {
@@ -48,6 +51,7 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (_) => PanoramaCaptureScreen(
           dependencies: widget.dependencies,
           initialMode: mode,
+          initialProfile: _selectedProfile,
         ),
       ),
     );
@@ -236,10 +240,45 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Guided angular targets, sensor horizon alignment, OpenCV spherical stitching, and validated 2:1 equirectangular export.',
+              'Progressive dark-to-lit spherical preview, profile-adaptive angular spacing, Camera2 FOV calibration, OpenCV stitching, and validated 2:1 equirectangular export.',
               style: Theme.of(context).textTheme.bodyMedium,
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: CaptureProfileCatalog.all.map((cfg) {
+                final selected = cfg.profile == _selectedProfile;
+                return ChoiceChip(
+                  label: Text(cfg.profile.label),
+                  selected: selected,
+                  selectedColor:
+                      MazphereColors.electricCyan.withValues(alpha: 0.2),
+                  side: BorderSide(
+                    color: selected
+                        ? MazphereColors.electricCyan
+                        : MazphereColors.borderNavy,
+                  ),
+                  labelStyle: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: selected
+                        ? MazphereColors.electricCyan
+                        : MazphereColors.textSecondary,
+                  ),
+                  onSelected: (_) =>
+                      setState(() => _selectedProfile = cfg.profile),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              CaptureProfileCatalog.forProfile(_selectedProfile).subtitle,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: MazphereColors.electricCyan,
+                  ),
+            ),
+            const SizedBox(height: 16),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(

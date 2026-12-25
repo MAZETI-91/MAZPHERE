@@ -106,6 +106,11 @@ class CameraViewModel extends ChangeNotifier {
         height: result.height,
         horizontalFovDeg: result.estimatedHorizontalFovDeg,
         verticalFovDeg: result.estimatedVerticalFovDeg,
+        cameraOrientation: result.cameraOrientation,
+        fovSource: result.fovSource,
+        exposureLocked: result.exposureLocked,
+        meanLuminance: result.meanLuminance,
+        exposureInfo: result.exposureInfo,
       );
       _session = await _storageRepository.getSession(_session!.id);
       _hardwareState = CameraHardwareState.ready;

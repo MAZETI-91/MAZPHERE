@@ -192,6 +192,8 @@ class StitchingCoordinator {
         processingDurationMs: raw.processingDurationMs,
         estimatedFocalLengthPx: raw.estimatedFocalLengthPx,
         validation: validation,
+        connectedComponentCount: raw.connectedComponentCount,
+        pairDiagnostics: raw.pairDiagnostics,
         diagnostics: raw.diagnostics,
       );
 

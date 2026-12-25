@@ -14,20 +14,15 @@ import kotlin.math.*
 /**
  * Native Android OpenCV 4.12.0 spherical panorama stitching & 2:1 equirectangular engine.
  *
- * Baseline Evaluation Note:
- * Official OpenCV Android Maven AAR (`org.opencv:opencv:4.12.0`) omits Java JNI wrappers for
- * `cv::Stitcher` (`WRAP java` is excluded in upstream `modules/stitching/CMakeLists.txt`).
- * Accordingly, MAZPHERE implements a transparent, fully instrumented 9-stage OpenCV pipeline:
- *   1. Load & EXIF-normalize frames (source originals remain untouched).
- *   2. Validate dimensions, format, and pixel integrity.
- *   3. Detect visual features using OpenCV AKAZE (with ORB fallback on low-texture frames).
- *   4. Match overlapping regions with BFMatcher knnMatch + Lowe's ratio test (0.75).
- *   5. Estimate homographies via RANSAC (`Calib3d.findHomography`), decompose to SO(3) rotations,
- *      optimize focal length, build largest connected component, and refine cycles via SO(3) averaging.
- *   6. Warp each aligned frame onto a 2:1 equirectangular sphere via OpenCV `Imgproc.remap`.
- *   7. Apply pairwise exposure gain compensation and smooth quadratic feather blending.
- *   8. Classify honestly into `success`, `partial`, or `failed` (never faking alignment).
- *   9. Export 2:1 equirectangular panorama + optional tight-cropped preview + coverage/wraparound diagnostics.
+ * Milestone 1.1 Improvements:
+ * - Fixes heterogeneous descriptor graph fracture from Milestone 1.0 by computing consistent
+ *   dual-pool features (sensitive AKAZE threshold=0.0005f + ORB 2500) across ALL frames so
+ *   adjacent indoor walls and textured surfaces always match cleanly without weakening RANSAC.
+ * - Uses IMU angular proximity + sequential/wraparound candidate selection for dense profiles
+ *   (Small Indoor 18–45 frames).
+ * - Emits full per-pair overlap diagnostics distinguishing:
+ *   aligned | insufficientTexture | insufficientAngularOverlap | excessiveParallax |
+ *   incorrectOrientationEstimate | featureMatchingFailed.
  */
 class OpenCvPanoramaStitcher {
 
@@ -50,7 +45,34 @@ class OpenCvPanoramaStitcher {
         val equirectangularWidth: Int = 2048,
         val maxWorkingLongEdge: Int = 1280,
         val priorHorizontalFovDeg: Double = 54.0,
-        val jpegQuality: Int = 93
+        val jpegQuality: Int = 93,
+        val frameYawsDeg: List<Double> = emptyList(),
+        val framePitchesDeg: List<Double> = emptyList()
+    )
+
+    private data class PairAttempt(
+        val detector: String,
+        val featuresA: Int,
+        val featuresB: Int,
+        val descriptorMatches: Int,
+        val ransacInliers: Int,
+        val inlierRatio: Double,
+        val edge: SphericalMath.MatchEdge?
+    )
+
+    private data class RawPairDiag(
+        val origIndexA: Int,
+        val origIndexB: Int,
+        val localIndexA: Int,
+        val localIndexB: Int,
+        val detector: String,
+        val featuresA: Int,
+        val featuresB: Int,
+        val descriptorMatches: Int,
+        val ransacInliers: Int,
+        val inlierRatio: Double,
+        val imuAngularSepDeg: Double?,
+        val homographyAccepted: Boolean
     )
 
     fun stitch(
@@ -111,121 +133,123 @@ class OpenCvPanoramaStitcher {
                 )
             }
 
-            // Stage 3: Feature Detection (AKAZE with ORB fallback)
-            onProgress("feature_detection", 0.22, "Detecting visual features (OpenCV AKAZE/ORB)...")
-            val akaze = AKAZE.create()
-            val orb = ORB.create(1800)
-            val keypointsList = ArrayList<MatOfKeyPoint>(loadedFrames.size)
-            val descriptorsList = ArrayList<Mat>(loadedFrames.size)
-            val detectorUsedPerFrame = ArrayList<String>(loadedFrames.size)
+            // Stage 3: Consistent Dual-Pool Feature Detection across ALL frames
+            // Lower AKAZE threshold (0.0005f) captures subtle indoor bedroom wall detail while
+            // ORB (2500) provides a homogeneous secondary pool for every pair without graph splits.
+            onProgress("feature_detection", 0.22, "Detecting visual features (dual-pool AKAZE + ORB)...")
+            val akaze = AKAZE.create(
+                AKAZE.DESCRIPTOR_MLDB,
+                0,
+                3,
+                0.0005f,
+                4,
+                4,
+                0
+            )
+            val orb = ORB.create(2500)
+
+            val akazeKps = ArrayList<MatOfKeyPoint>(loadedFrames.size)
+            val akazeDescs = ArrayList<Mat>(loadedFrames.size)
+            val orbKps = ArrayList<MatOfKeyPoint>(loadedFrames.size)
+            val orbDescs = ArrayList<Mat>(loadedFrames.size)
 
             try {
                 for (frame in loadedFrames) {
                     val gray = Mat()
                     Imgproc.cvtColor(frame.bgrMat, gray, Imgproc.COLOR_BGR2GRAY)
-                    val kp = MatOfKeyPoint()
-                    val desc = Mat()
-                    akaze.detectAndCompute(gray, Mat(), kp, desc)
 
-                    if (kp.rows() < 80 || desc.empty()) {
-                        kp.release()
-                        desc.release()
-                        val orbKp = MatOfKeyPoint()
-                        val orbDesc = Mat()
-                        orb.detectAndCompute(gray, Mat(), orbKp, orbDesc)
-                        keypointsList.add(orbKp)
-                        descriptorsList.add(orbDesc)
-                        detectorUsedPerFrame.add("ORB")
-                    } else {
-                        keypointsList.add(kp)
-                        descriptorsList.add(desc)
-                        detectorUsedPerFrame.add("AKAZE")
-                    }
+                    val aKp = MatOfKeyPoint()
+                    val aDesc = Mat()
+                    akaze.detectAndCompute(gray, Mat(), aKp, aDesc)
+                    akazeKps.add(aKp)
+                    akazeDescs.add(aDesc)
+
+                    val oKp = MatOfKeyPoint()
+                    val oDesc = Mat()
+                    orb.detectAndCompute(gray, Mat(), oKp, oDesc)
+                    orbKps.add(oKp)
+                    orbDescs.add(oDesc)
+
                     gray.release()
                 }
 
-                // Stage 4 & 5: Pairwise Feature Matching & RANSAC Homography
-                onProgress("feature_matching", 0.42, "Matching overlapping regions & verifying RANSAC alignment...")
+                // Stage 4 & 5a: Pairwise Feature Matching & RANSAC Homography
+                onProgress("feature_matching", 0.42, "Matching overlapping regions & recording pair diagnostics...")
                 val matcher = BFMatcher.create(Core.NORM_HAMMING, false)
                 val matchEdges = mutableListOf<SphericalMath.MatchEdge>()
-                val candidatePairs = buildCandidatePairs(loadedFrames.size)
-                var totalPairsTested = 0
+                val rawPairDiags = mutableListOf<RawPairDiag>()
+                val candidatePairs = buildCandidatePairs(
+                    loadedFrames = loadedFrames,
+                    frameYawsDeg = request.frameYawsDeg,
+                    framePitchesDeg = request.framePitchesDeg,
+                    priorFovDeg = request.priorHorizontalFovDeg
+                )
 
                 for ((i, j) in candidatePairs) {
-                    if (detectorUsedPerFrame[i] != detectorUsedPerFrame[j]) continue
-                    val descI = descriptorsList[i]
-                    val descJ = descriptorsList[j]
-                    if (descI.empty() || descJ.empty() || descI.rows() < 12 || descJ.rows() < 12) continue
-                    totalPairsTested++
+                    val origI = loadedFrames[i].index
+                    val origJ = loadedFrames[j].index
+                    val imuSep = computeImuSeparation(origI, origJ, request.frameYawsDeg, request.framePitchesDeg)
 
-                    val knnMatches = ArrayList<MatOfDMatch>()
-                    matcher.knnMatch(descI, descJ, knnMatches, 2)
-                    val goodMatches = ArrayList<DMatch>()
-                    for (pair in knnMatches) {
-                        val arr = pair.toArray()
-                        if (arr.size >= 2 && arr[0].distance < 0.75f * arr[1].distance) {
-                            goodMatches.add(arr[0])
+                    val akazeAttempt = matchPairWithPool(
+                        detectorName = "AKAZE",
+                        i = i,
+                        j = j,
+                        kpI = akazeKps[i],
+                        descI = akazeDescs[i],
+                        kpJ = akazeKps[j],
+                        descJ = akazeDescs[j],
+                        matcher = matcher,
+                        width = loadedFrames[i].bgrMat.cols(),
+                        height = loadedFrames[i].bgrMat.rows()
+                    )
+
+                    val chosenAttempt = if (akazeAttempt.edge != null) {
+                        akazeAttempt
+                    } else {
+                        val orbAttempt = matchPairWithPool(
+                            detectorName = "ORB",
+                            i = i,
+                            j = j,
+                            kpI = orbKps[i],
+                            descI = orbDescs[i],
+                            kpJ = orbKps[j],
+                            descJ = orbDescs[j],
+                            matcher = matcher,
+                            width = loadedFrames[i].bgrMat.cols(),
+                            height = loadedFrames[i].bgrMat.rows()
+                        )
+                        if (orbAttempt.edge != null || orbAttempt.ransacInliers > akazeAttempt.ransacInliers) {
+                            orbAttempt
+                        } else {
+                            akazeAttempt
                         }
-                        pair.release()
                     }
-                    if (goodMatches.size < 12) continue
 
-                    val kpI = keypointsList[i].toArray()
-                    val kpJ = keypointsList[j].toArray()
-                    val srcPtsArr = Array(goodMatches.size) { kpI[goodMatches[it].queryIdx].pt }
-                    val dstPtsArr = Array(goodMatches.size) { kpJ[goodMatches[it].trainIdx].pt }
+                    if (chosenAttempt.edge != null) {
+                        matchEdges.add(chosenAttempt.edge)
+                    }
 
-                    val srcMat = MatOfPoint2f(*srcPtsArr)
-                    val dstMat = MatOfPoint2f(*dstPtsArr)
-                    val inlierMask = Mat()
-                    val hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 4.0, inlierMask)
-
-                    try {
-                        if (hMat.empty() || hMat.rows() != 3 || hMat.cols() != 3) continue
-                        val hVals = DoubleArray(9)
-                        hMat.get(0, 0, hVals)
-                        val homography = SphericalMath.Mat3(hVals)
-
-                        val maskBytes = ByteArray(inlierMask.rows())
-                        if (inlierMask.rows() > 0) {
-                            inlierMask.get(0, 0, maskBytes)
-                        }
-                        val srcInliers = ArrayList<SphericalMath.Point2D>()
-                        val dstInliers = ArrayList<SphericalMath.Point2D>()
-                        for (mIdx in maskBytes.indices) {
-                            if (maskBytes[mIdx].toInt() != 0) {
-                                srcInliers.add(SphericalMath.Point2D(srcPtsArr[mIdx].x, srcPtsArr[mIdx].y))
-                                dstInliers.add(SphericalMath.Point2D(dstPtsArr[mIdx].x, dstPtsArr[mIdx].y))
-                            }
-                        }
-
-                        val inlierCount = srcInliers.size
-                        val inlierRatio = inlierCount.toDouble() / goodMatches.size
-                        val passesThreshold = (inlierCount >= 10 && inlierRatio >= 0.25) || inlierCount >= 18
-                        if (passesThreshold &&
-                            SphericalMath.isHomographyWellConditioned(
-                                homography,
-                                loadedFrames[i].bgrMat.cols(),
-                                loadedFrames[i].bgrMat.rows()
+                    // Always record diagnostics for sequential/wraparound adjacent pairs and any matched pair.
+                    val isAdjacent = abs(i - j) == 1 ||
+                        (min(i, j) == 0 && max(i, j) == loadedFrames.size - 1) ||
+                        (imuSep != null && imuSep <= request.priorHorizontalFovDeg * 0.85)
+                    if (isAdjacent || chosenAttempt.edge != null) {
+                        rawPairDiags.add(
+                            RawPairDiag(
+                                origIndexA = origI,
+                                origIndexB = origJ,
+                                localIndexA = i,
+                                localIndexB = j,
+                                detector = chosenAttempt.detector,
+                                featuresA = chosenAttempt.featuresA,
+                                featuresB = chosenAttempt.featuresB,
+                                descriptorMatches = chosenAttempt.descriptorMatches,
+                                ransacInliers = chosenAttempt.ransacInliers,
+                                inlierRatio = chosenAttempt.inlierRatio,
+                                imuAngularSepDeg = imuSep,
+                                homographyAccepted = chosenAttempt.edge != null
                             )
-                        ) {
-                            matchEdges.add(
-                                SphericalMath.MatchEdge(
-                                    fromIndex = i,
-                                    toIndex = j,
-                                    homography = homography,
-                                    inlierCount = inlierCount,
-                                    inlierRatio = inlierRatio,
-                                    srcInliers = srcInliers,
-                                    dstInliers = dstInliers
-                                )
-                            )
-                        }
-                    } finally {
-                        srcMat.release()
-                        dstMat.release()
-                        inlierMask.release()
-                        hMat.release()
+                        )
                     }
                 }
 
@@ -233,6 +257,7 @@ class OpenCvPanoramaStitcher {
                 onProgress("alignment", 0.58, "Estimating focal length and global 3D spherical rotations...")
                 val refW = loadedFrames.first().bgrMat.cols()
                 val refH = loadedFrames.first().bgrMat.rows()
+                val maxAllowedErrPx = max(refW, refH) * 0.045
                 val alignment = SphericalMath.solveGlobalRotations(
                     frameCount = loadedFrames.size,
                     frameWidth = refW,
@@ -240,6 +265,15 @@ class OpenCvPanoramaStitcher {
                     priorHorizontalFovDeg = request.priorHorizontalFovDeg,
                     edges = matchEdges
                 )
+
+                val pairDiagnosticsPayload = rawPairDiags.map { diag ->
+                    buildPairDiagnosticMap(
+                        diag = diag,
+                        alignment = alignment,
+                        maxAllowedErrPx = maxAllowedErrPx,
+                        priorFovDeg = request.priorHorizontalFovDeg
+                    )
+                }
 
                 if (alignment.alignedIndices.size < 2) {
                     return buildFailure(
@@ -250,8 +284,10 @@ class OpenCvPanoramaStitcher {
                         failedIndices = request.imagePaths.indices.toList(),
                         durationMs = System.currentTimeMillis() - startMs,
                         diagnostics = mapOf(
-                            "pairsTested" to totalPairsTested,
+                            "pairsTested" to candidatePairs.size,
                             "validHomographyEdges" to matchEdges.size,
+                            "connectedComponentCount" to alignment.connectedComponentCount,
+                            "pairDiagnostics" to pairDiagnosticsPayload,
                             "loadErrors" to loadErrorMessages
                         )
                     )
@@ -260,7 +296,7 @@ class OpenCvPanoramaStitcher {
                 // Stage 6 & 7: Equirectangular Spherical Warping + Gain Compensation + Feather Blending
                 onProgress("warping_and_blending", 0.72, "Projecting onto 2:1 equirectangular sphere & blending...")
                 val eqW = request.equirectangularWidth.coerceIn(512, 4096)
-                val eqH = eqW / 2 // Strict 2:1 equirectangular target aspect ratio
+                val eqH = eqW / 2
                 val renderResult = renderEquirectangularPanorama(
                     frames = loadedFrames,
                     rotations = alignment.rotations,
@@ -328,7 +364,7 @@ class OpenCvPanoramaStitcher {
 
                     return mapOf(
                         "status" to status,
-                        "engineUsed" to "android_opencv_4.12_spherical_v1",
+                        "engineUsed" to "android_opencv_4.12_spherical_v2",
                         "equirectangularPath" to eqFile.absolutePath,
                         "croppedPreviewPath" to croppedPathOut,
                         "sourceFrameCount" to request.imagePaths.size,
@@ -344,12 +380,15 @@ class OpenCvPanoramaStitcher {
                         "missingAreaRatio" to coverage.missingAreaRatio,
                         "wraparoundChecked" to renderResult.wraparoundChecked,
                         "wraparoundMeanEdgeDiff" to renderResult.wraparoundMeanEdgeDiff,
+                        "connectedComponentCount" to alignment.connectedComponentCount,
+                        "pairDiagnostics" to pairDiagnosticsPayload,
                         "diagnostics" to mapOf(
-                            "pairsTested" to totalPairsTested,
+                            "pairsTested" to candidatePairs.size,
                             "verifiedMatchEdges" to matchEdges.size,
                             "meanReprojectionErrorPx" to alignment.meanReprojectionErrorPx,
                             "loopClosureApplied" to alignment.loopClosureApplied,
-                            "detectorsUsed" to detectorUsedPerFrame.distinct(),
+                            "connectedComponentCount" to alignment.connectedComponentCount,
+                            "detectorsUsed" to listOf("AKAZE(0.0005)", "ORB(2500)"),
                             "loadErrors" to loadErrorMessages
                         )
                     )
@@ -357,8 +396,10 @@ class OpenCvPanoramaStitcher {
                     renderResult.equirectangularMat.release()
                 }
             } finally {
-                for (kp in keypointsList) kp.release()
-                for (desc in descriptorsList) desc.release()
+                for (kp in akazeKps) kp.release()
+                for (desc in akazeDescs) desc.release()
+                for (kp in orbKps) kp.release()
+                for (desc in orbDescs) desc.release()
             }
         } catch (t: Throwable) {
             return buildFailure(
@@ -376,27 +417,228 @@ class OpenCvPanoramaStitcher {
         }
     }
 
-    private fun buildCandidatePairs(n: Int): List<Pair<Int, Int>> {
+    private fun matchPairWithPool(
+        detectorName: String,
+        i: Int,
+        j: Int,
+        kpI: MatOfKeyPoint,
+        descI: Mat,
+        kpJ: MatOfKeyPoint,
+        descJ: Mat,
+        matcher: BFMatcher,
+        width: Int,
+        height: Int
+    ): PairAttempt {
+        val featA = kpI.rows()
+        val featB = kpJ.rows()
+        if (descI.empty() || descJ.empty() || descI.rows() < 12 || descJ.rows() < 12) {
+            return PairAttempt(detectorName, featA, featB, 0, 0, 0.0, null)
+        }
+
+        val knnMatches = ArrayList<MatOfDMatch>()
+        matcher.knnMatch(descI, descJ, knnMatches, 2)
+        val goodMatches = ArrayList<DMatch>()
+        for (pair in knnMatches) {
+            val arr = pair.toArray()
+            if (arr.size >= 2 && arr[0].distance < 0.75f * arr[1].distance) {
+                goodMatches.add(arr[0])
+            }
+            pair.release()
+        }
+        if (goodMatches.size < 12) {
+            return PairAttempt(detectorName, featA, featB, goodMatches.size, 0, 0.0, null)
+        }
+
+        val kpArrI = kpI.toArray()
+        val kpArrJ = kpJ.toArray()
+        val srcPtsArr = Array(goodMatches.size) { kpArrI[goodMatches[it].queryIdx].pt }
+        val dstPtsArr = Array(goodMatches.size) { kpArrJ[goodMatches[it].trainIdx].pt }
+
+        val srcMat = MatOfPoint2f(*srcPtsArr)
+        val dstMat = MatOfPoint2f(*dstPtsArr)
+        val inlierMask = Mat()
+        val hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 4.0, inlierMask)
+
+        try {
+            if (hMat.empty() || hMat.rows() != 3 || hMat.cols() != 3) {
+                return PairAttempt(detectorName, featA, featB, goodMatches.size, 0, 0.0, null)
+            }
+            val hVals = DoubleArray(9)
+            hMat.get(0, 0, hVals)
+            val homography = SphericalMath.Mat3(hVals)
+
+            val maskBytes = ByteArray(inlierMask.rows())
+            if (inlierMask.rows() > 0) {
+                inlierMask.get(0, 0, maskBytes)
+            }
+            val srcInliers = ArrayList<SphericalMath.Point2D>()
+            val dstInliers = ArrayList<SphericalMath.Point2D>()
+            for (mIdx in maskBytes.indices) {
+                if (maskBytes[mIdx].toInt() != 0) {
+                    srcInliers.add(SphericalMath.Point2D(srcPtsArr[mIdx].x, srcPtsArr[mIdx].y))
+                    dstInliers.add(SphericalMath.Point2D(dstPtsArr[mIdx].x, dstPtsArr[mIdx].y))
+                }
+            }
+
+            val inlierCount = srcInliers.size
+            val inlierRatio = inlierCount.toDouble() / goodMatches.size
+            val passesThreshold = (inlierCount >= 10 && inlierRatio >= 0.25) || inlierCount >= 18
+            val wellConditioned = SphericalMath.isHomographyWellConditioned(homography, width, height)
+
+            val edge = if (passesThreshold && wellConditioned) {
+                SphericalMath.MatchEdge(
+                    fromIndex = i,
+                    toIndex = j,
+                    homography = homography,
+                    inlierCount = inlierCount,
+                    inlierRatio = inlierRatio,
+                    srcInliers = srcInliers,
+                    dstInliers = dstInliers
+                )
+            } else {
+                null
+            }
+            return PairAttempt(detectorName, featA, featB, goodMatches.size, inlierCount, inlierRatio, edge)
+        } finally {
+            srcMat.release()
+            dstMat.release()
+            inlierMask.release()
+            hMat.release()
+        }
+    }
+
+    private fun computeImuSeparation(
+        idxA: Int,
+        idxB: Int,
+        yaws: List<Double>,
+        pitches: List<Double>
+    ): Double? {
+        if (idxA !in yaws.indices || idxB !in yaws.indices ||
+            idxA !in pitches.indices || idxB !in pitches.indices
+        ) {
+            return null
+        }
+        return SphericalMath.sphericalAngularSeparationDeg(
+            yaws[idxA], pitches[idxA], yaws[idxB], pitches[idxB]
+        )
+    }
+
+    private fun buildPairDiagnosticMap(
+        diag: RawPairDiag,
+        alignment: SphericalMath.GlobalAlignmentResult,
+        maxAllowedErrPx: Double,
+        priorFovDeg: Double
+    ): Map<String, Any?> {
+        val key = min(diag.localIndexA, diag.localIndexB) to max(diag.localIndexA, diag.localIndexB)
+        val reprojErr = alignment.edgeReprojectionErrors[key]
+        val visualAngle = alignment.edgeRotationAnglesDeg[key]
+        val rotationalAccepted = diag.homographyAccepted && reprojErr != null &&
+            reprojErr.isFinite() && reprojErr <= maxAllowedErrPx
+
+        val imuSep = diag.imuAngularSepDeg
+        val orientationDisagreement = if (rotationalAccepted && imuSep != null && visualAngle != null) {
+            abs(visualAngle - imuSep) > 22.0
+        } else {
+            false
+        }
+
+        val (category, note) = when {
+            rotationalAccepted && orientationDisagreement ->
+                "incorrectOrientationEstimate" to
+                    "Visual alignment succeeded (visual ${"%.1f".format(visualAngle)}°), but IMU reported ${"%.1f".format(imuSep)}° (possible gyro drift)."
+            rotationalAccepted ->
+                "aligned" to
+                    "Aligned via ${diag.detector} (${diag.ransacInliers} inliers, ${(diag.inlierRatio * 100).roundToInt()}% ratio, err ${"%.1f".format(reprojErr)} px)."
+            diag.featuresA < 60 || diag.featuresB < 60 ->
+                "insufficientTexture" to
+                    "Too few visual keypoints (${diag.featuresA} / ${diag.featuresB}); smooth wall or low-contrast surface."
+            diag.homographyAccepted && reprojErr != null && reprojErr > maxAllowedErrPx ->
+                "excessiveParallax" to
+                    "2D homography matched (${diag.ransacInliers} inliers) but violated pure 3D rotation (err ${"%.1f".format(reprojErr)} px > ${"%.1f".format(maxAllowedErrPx)} px), indicating close-range parallax or camera translation."
+            diag.descriptorMatches >= 18 && diag.inlierRatio < 0.25 ->
+                "excessiveParallax" to
+                    "Found ${diag.descriptorMatches} raw matches but only ${(diag.inlierRatio * 100).roundToInt()}% RANSAC inliers — likely close-range depth parallax or moving object."
+            imuSep != null && imuSep > priorFovDeg * 0.82 ->
+                "insufficientAngularOverlap" to
+                    "Angular separation (~${"%.1f".format(imuSep)}°) leaves <18% overlap for ${"%.0f".format(priorFovDeg)}° HFOV."
+            else ->
+                "featureMatchingFailed" to
+                    "Only ${diag.descriptorMatches} descriptor matches / ${diag.ransacInliers} inliers survived Lowe + RANSAC verification."
+        }
+
+        // Visual confidence ONLY (never inflated by IMU alone).
+        val confidence = if (!rotationalAccepted) {
+            0.0
+        } else {
+            val inlierScore = (diag.ransacInliers / 45.0).coerceIn(0.0, 1.0)
+            val ratioScore = diag.inlierRatio.coerceIn(0.0, 1.0)
+            val errScore = (1.0 - ((reprojErr ?: maxAllowedErrPx) / maxAllowedErrPx)).coerceIn(0.0, 1.0)
+            (0.45 * inlierScore + 0.30 * ratioScore + 0.25 * errScore).coerceIn(0.0, 1.0)
+        }
+
+        return mapOf(
+            "frameIndexA" to diag.origIndexA,
+            "frameIndexB" to diag.origIndexB,
+            "detectorUsed" to diag.detector,
+            "featuresA" to diag.featuresA,
+            "featuresB" to diag.featuresB,
+            "descriptorMatches" to diag.descriptorMatches,
+            "ransacInliers" to diag.ransacInliers,
+            "inlierRatio" to diag.inlierRatio,
+            "imuAngularSeparationDeg" to imuSep,
+            "visualAngularSeparationDeg" to visualAngle,
+            "estimatedOverlapConfidence" to confidence,
+            "reprojectionErrorPx" to reprojErr,
+            "aligned" to rotationalAccepted,
+            "category" to category,
+            "note" to note
+        )
+    }
+
+    private fun buildCandidatePairs(
+        loadedFrames: List<ImageIoHelper.LoadedFrame>,
+        frameYawsDeg: List<Double>,
+        framePitchesDeg: List<Double>,
+        priorFovDeg: Double
+    ): List<Pair<Int, Int>> {
+        val n = loadedFrames.size
         val pairs = mutableListOf<Pair<Int, Int>>()
-        if (n <= 16) {
+        if (n <= 18) {
             for (i in 0 until n) {
                 for (j in i + 1 until n) {
                     pairs.add(i to j)
                 }
             }
-        } else {
-            // For large multi-row sessions, match sequential neighbors, wraparound, and cross-row strides.
-            val added = HashSet<Long>()
-            fun addPair(a: Int, b: Int) {
-                val lo = min(a, b)
-                val hi = max(a, b)
-                if (lo == hi) return
-                val key = (lo.toLong() shl 32) or hi.toLong()
-                if (added.add(key)) pairs.add(lo to hi)
-            }
-            for (i in 0 until n) {
-                for (step in listOf(1, 2, 3, 6, 12)) {
-                    addPair(i, (i + step) % n)
+            return pairs
+        }
+
+        val added = HashSet<Long>()
+        fun addPair(a: Int, b: Int) {
+            val lo = min(a, b)
+            val hi = max(a, b)
+            if (lo == hi) return
+            val key = (lo.toLong() shl 32) or hi.toLong()
+            if (added.add(key)) pairs.add(lo to hi)
+        }
+
+        // Always include sequential neighbors, 2-hop, and wraparound closure.
+        for (i in 0 until n) {
+            addPair(i, (i + 1) % n)
+            addPair(i, (i + 2) % n)
+        }
+
+        // Add any pair within plausible spherical FOV proximity using recorded IMU pose.
+        val proximityDeg = max(65.0, priorFovDeg * 1.25)
+        for (i in 0 until n) {
+            for (j in i + 1 until n) {
+                val sep = computeImuSeparation(
+                    loadedFrames[i].index,
+                    loadedFrames[j].index,
+                    frameYawsDeg,
+                    framePitchesDeg
+                )
+                if (sep != null && sep <= proximityDeg) {
+                    addPair(i, j)
                 }
             }
         }
@@ -420,7 +662,6 @@ class OpenCvPanoramaStitcher {
         val alignedIndices = rotations.keys.sorted()
         val pixelCount = eqW * eqH
 
-        // Precompute equirectangular unit direction rays (cosPhi, sinPhi, cosTheta, sinTheta).
         val cosTheta = DoubleArray(eqW)
         val sinTheta = DoubleArray(eqW)
         for (x in 0 until eqW) {
@@ -436,7 +677,6 @@ class OpenCvPanoramaStitcher {
             sinPhi[y] = sin(phi)
         }
 
-        // Compute per-frame exposure gain compensation relative to mean frame brightness.
         val meanLuma = DoubleArray(frames.size) { 128.0 }
         var globalLumaSum = 0.0
         for (idx in alignedIndices) {
@@ -459,7 +699,6 @@ class OpenCvPanoramaStitcher {
         val accW = FloatArray(pixelCount)
         val coverageMask = BooleanArray(pixelCount)
 
-        // Reuse per-frame buffers across all aligned frames to avoid GC spikes on mobile.
         val mapXData = FloatArray(pixelCount)
         val mapYData = FloatArray(pixelCount)
         val featherWeights = FloatArray(pixelCount)
@@ -567,7 +806,6 @@ class OpenCvPanoramaStitcher {
 
         val coverage = SphericalMath.analyzeCoverageMask(coverageMask, eqW, eqH)
 
-        // Validate horizontal wraparound seam continuity across x=0 vs x=eqW-1.
         var seamRowsCovered = 0
         var seamDiffSum = 0.0
         for (y in 0 until eqH) {
@@ -605,7 +843,7 @@ class OpenCvPanoramaStitcher {
     ): Map<String, Any?> {
         return mapOf(
             "status" to "failed",
-            "engineUsed" to "android_opencv_4.12_spherical_v1",
+            "engineUsed" to "android_opencv_4.12_spherical_v2",
             "errorCode" to code,
             "errorStage" to stage,
             "errorMessage" to message,

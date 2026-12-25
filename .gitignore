@@ -43,3 +43,8 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+*.apk
+*.aab
+
+# Local milestone engineering docs & reports (kept local, excluded from Git)
+/docs/

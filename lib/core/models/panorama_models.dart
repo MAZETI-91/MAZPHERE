@@ -55,6 +55,107 @@ enum CoverageClassification {
   }
 }
 
+/// Diagnostic classification for an adjacent or candidate image pair (Milestone 1.1 Task C).
+enum OverlapDiagnosticCategory {
+  aligned('Aligned'),
+  insufficientAngularOverlap('Insufficient Angular Overlap'),
+  insufficientTexture('Insufficient Image Texture'),
+  excessiveParallax('Excessive Parallax / Motion'),
+  incorrectOrientationEstimate('Orientation Estimate Mismatch'),
+  featureMatchingFailed('Feature Matching Failure');
+
+  const OverlapDiagnosticCategory(this.label);
+
+  final String label;
+
+  static OverlapDiagnosticCategory fromName(String? name) {
+    return OverlapDiagnosticCategory.values.firstWhere(
+      (c) => c.name == name,
+      orElse: () => OverlapDiagnosticCategory.featureMatchingFailed,
+    );
+  }
+}
+
+/// Detailed per-pair feature matching, RANSAC, and overlap diagnostic record.
+class PairOverlapDiagnostic {
+  const PairOverlapDiagnostic({
+    required this.frameIndexA,
+    required this.frameIndexB,
+    required this.detectorUsed,
+    required this.featuresA,
+    required this.featuresB,
+    required this.descriptorMatches,
+    required this.ransacInliers,
+    required this.inlierRatio,
+    required this.estimatedOverlapConfidence,
+    required this.aligned,
+    required this.category,
+    required this.note,
+    this.imuAngularSeparationDeg,
+    this.visualAngularSeparationDeg,
+    this.reprojectionErrorPx,
+  });
+
+  final int frameIndexA;
+  final int frameIndexB;
+  final String detectorUsed;
+  final int featuresA;
+  final int featuresB;
+  final int descriptorMatches;
+  final int ransacInliers;
+  final double inlierRatio;
+  final double? imuAngularSeparationDeg;
+  final double? visualAngularSeparationDeg;
+  final double estimatedOverlapConfidence;
+  final double? reprojectionErrorPx;
+  final bool aligned;
+  final OverlapDiagnosticCategory category;
+  final String note;
+
+  Map<String, dynamic> toJson() => {
+        'frameIndexA': frameIndexA,
+        'frameIndexB': frameIndexB,
+        'detectorUsed': detectorUsed,
+        'featuresA': featuresA,
+        'featuresB': featuresB,
+        'descriptorMatches': descriptorMatches,
+        'ransacInliers': ransacInliers,
+        'inlierRatio': inlierRatio,
+        'imuAngularSeparationDeg': imuAngularSeparationDeg,
+        'visualAngularSeparationDeg': visualAngularSeparationDeg,
+        'estimatedOverlapConfidence': estimatedOverlapConfidence,
+        'reprojectionErrorPx': reprojectionErrorPx,
+        'aligned': aligned,
+        'category': category.name,
+        'note': note,
+      };
+
+  factory PairOverlapDiagnostic.fromJson(Map<String, dynamic> json) =>
+      PairOverlapDiagnostic(
+        frameIndexA: (json['frameIndexA'] as num?)?.toInt() ?? 0,
+        frameIndexB: (json['frameIndexB'] as num?)?.toInt() ?? 0,
+        detectorUsed: json['detectorUsed']?.toString() ?? 'unknown',
+        featuresA: (json['featuresA'] as num?)?.toInt() ?? 0,
+        featuresB: (json['featuresB'] as num?)?.toInt() ?? 0,
+        descriptorMatches: (json['descriptorMatches'] as num?)?.toInt() ?? 0,
+        ransacInliers: (json['ransacInliers'] as num?)?.toInt() ?? 0,
+        inlierRatio: (json['inlierRatio'] as num?)?.toDouble() ?? 0.0,
+        imuAngularSeparationDeg:
+            (json['imuAngularSeparationDeg'] as num?)?.toDouble(),
+        visualAngularSeparationDeg:
+            (json['visualAngularSeparationDeg'] as num?)?.toDouble(),
+        estimatedOverlapConfidence:
+            (json['estimatedOverlapConfidence'] as num?)?.toDouble() ?? 0.0,
+        reprojectionErrorPx:
+            (json['reprojectionErrorPx'] as num?)?.toDouble(),
+        aligned: json['aligned'] as bool? ?? false,
+        category: OverlapDiagnosticCategory.fromName(
+          json['category']?.toString(),
+        ),
+        note: json['note']?.toString() ?? '',
+      );
+}
+
 /// Validation report for an exported equirectangular panorama image.
 class EquirectangularValidation {
   const EquirectangularValidation({
@@ -154,6 +255,8 @@ class PanoramaMetadata {
     required this.processingDurationMs,
     required this.estimatedFocalLengthPx,
     required this.validation,
+    this.connectedComponentCount = 1,
+    this.pairDiagnostics = const <PairOverlapDiagnostic>[],
     this.diagnostics = const <String, dynamic>{},
   });
 
@@ -174,6 +277,8 @@ class PanoramaMetadata {
   final int processingDurationMs;
   final double estimatedFocalLengthPx;
   final EquirectangularValidation validation;
+  final int connectedComponentCount;
+  final List<PairOverlapDiagnostic> pairDiagnostics;
   final Map<String, dynamic> diagnostics;
 
   Map<String, dynamic> toJson() => {
@@ -194,6 +299,8 @@ class PanoramaMetadata {
         'processingDurationMs': processingDurationMs,
         'estimatedFocalLengthPx': estimatedFocalLengthPx,
         'validation': validation.toJson(),
+        'connectedComponentCount': connectedComponentCount,
+        'pairDiagnostics': pairDiagnostics.map((d) => d.toJson()).toList(),
         'diagnostics': diagnostics,
       };
 
@@ -222,6 +329,16 @@ class PanoramaMetadata {
         validation: EquirectangularValidation.fromJson(
           json['validation'] as Map<String, dynamic>,
         ),
+        connectedComponentCount:
+            (json['connectedComponentCount'] as num?)?.toInt() ?? 1,
+        pairDiagnostics:
+            (json['pairDiagnostics'] as List<dynamic>? ?? const [])
+                .map(
+                  (e) => PairOverlapDiagnostic.fromJson(
+                    Map<String, dynamic>.from(e as Map),
+                  ),
+                )
+                .toList(),
         diagnostics: Map<String, dynamic>.from(
           json['diagnostics'] as Map? ?? const {},
         ),

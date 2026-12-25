@@ -2,6 +2,7 @@ package com.mazphere.mazphere
 
 import android.os.Handler
 import android.os.Looper
+import com.mazphere.mazphere.camera.CameraCalibrationHelper
 import com.mazphere.mazphere.stitching.OpenCvPanoramaStitcher
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -44,10 +45,19 @@ class MainActivity : FlutterActivity() {
                         result.success(
                             mapOf(
                                 "ready" to loaded,
-                                "engine" to "android_opencv_4.12_spherical_v1",
+                                "engine" to "android_opencv_4.12_spherical_v2",
                                 "openCvLoaded" to loaded
                             )
                         )
+                    }
+
+                    "getCameraCharacteristics" -> {
+                        val preferBack = call.argument<Boolean>("preferBackCamera") ?: true
+                        val characteristics = CameraCalibrationHelper.readCameraCharacteristics(
+                            context = applicationContext,
+                            preferBackCamera = preferBack
+                        )
+                        result.success(characteristics)
                     }
 
                     "stitchPanorama" -> {
@@ -57,6 +67,8 @@ class MainActivity : FlutterActivity() {
                         val eqWidth = call.argument<Int>("equirectangularWidth") ?: 2048
                         val maxLongEdge = call.argument<Int>("maxWorkingLongEdge") ?: 1280
                         val priorFov = call.argument<Double>("priorHorizontalFovDeg") ?: 54.0
+                        val frameYaws = call.argument<List<Double>>("frameYawsDeg").orEmpty()
+                        val framePitches = call.argument<List<Double>>("framePitchesDeg").orEmpty()
 
                         if (eqPath.isNullOrBlank()) {
                             result.error("INVALID_ARGS", "equirectangularOutputPath is required.", null)
@@ -69,7 +81,9 @@ class MainActivity : FlutterActivity() {
                             croppedOutputPath = cropPath,
                             equirectangularWidth = eqWidth,
                             maxWorkingLongEdge = maxLongEdge,
-                            priorHorizontalFovDeg = priorFov
+                            priorHorizontalFovDeg = priorFov,
+                            frameYawsDeg = frameYaws,
+                            framePitchesDeg = framePitches
                         )
 
                         stitchScope.launch {

@@ -2,7 +2,7 @@
 abstract final class AppConstants {
   static const String appName = 'MAZPHERE';
   static const String appTagline = '360° Photo Sphere Studio';
-  static const String milestoneLabel = 'Milestone 1 · Photography Foundation';
+  static const String milestoneLabel = 'Milestone 1.1 · Adaptive 360° Studio';
 
   // Native platform channel identifiers (Android Kotlin / future iOS Swift).
   static const String stitcherMethodChannel = 'com.mazphere.app/stitcher';

@@ -89,6 +89,8 @@ class RawStitchOutput {
     this.missingAreaRatio = 1.0,
     this.wraparoundChecked = false,
     this.wraparoundMeanEdgeDiff = 255.0,
+    this.connectedComponentCount = 1,
+    this.pairDiagnostics = const <PairOverlapDiagnostic>[],
     this.errorCode,
     this.errorStage,
     this.errorMessage,
@@ -112,6 +114,8 @@ class RawStitchOutput {
   final double missingAreaRatio;
   final bool wraparoundChecked;
   final double wraparoundMeanEdgeDiff;
+  final int connectedComponentCount;
+  final List<PairOverlapDiagnostic> pairDiagnostics;
   final String? errorCode;
   final String? errorStage;
   final String? errorMessage;

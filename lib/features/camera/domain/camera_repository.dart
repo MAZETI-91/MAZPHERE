@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:camera/camera.dart';
 
+import '../../../core/models/camera_calibration.dart';
+
 enum CameraPermissionState {
   unknown,
   granted,
@@ -19,7 +21,7 @@ enum CameraHardwareState {
   error,
 }
 
-/// Captures raw file output and estimated optical characteristics from the device camera.
+/// Captures raw file output, EXIF-upright dimensions, optical FOV, and exposure/texture telemetry.
 class CameraCaptureResult {
   const CameraCaptureResult({
     required this.tempFile,
@@ -28,6 +30,12 @@ class CameraCaptureResult {
     required this.capturedAt,
     required this.estimatedHorizontalFovDeg,
     required this.estimatedVerticalFovDeg,
+    this.cameraOrientation = 'portrait',
+    this.fovSource = 'documented_fallback_54x68',
+    this.exposureLocked = false,
+    this.meanLuminance,
+    this.textureScore,
+    this.exposureInfo = const <String, dynamic>{},
   });
 
   final File tempFile;
@@ -36,6 +44,14 @@ class CameraCaptureResult {
   final DateTime capturedAt;
   final double estimatedHorizontalFovDeg;
   final double estimatedVerticalFovDeg;
+  final String cameraOrientation;
+  final String fovSource;
+  final bool exposureLocked;
+  final double? meanLuminance;
+
+  /// Normalized visual edge-texture richness score in [0, 1] (values < 0.15 warn of low texture).
+  final double? textureScore;
+  final Map<String, dynamic> exposureInfo;
 }
 
 /// Abstract camera permission gateway for clean dependency injection and testing.
@@ -51,6 +67,7 @@ abstract class CameraGateway {
   CameraController? get controller;
   bool get isExposureLocked;
   double get previewAspectRatio;
+  CameraCalibrationInfo get calibration;
 
   Future<void> initialize({
     ResolutionPreset preset = ResolutionPreset.high,

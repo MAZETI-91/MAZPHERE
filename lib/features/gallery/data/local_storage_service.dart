@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/errors/app_failure.dart';
 import '../../../core/models/capture_models.dart';
+import '../../../core/models/capture_profile.dart';
 import '../../../core/models/panorama_models.dart';
 import '../../../core/utils/file_naming_utils.dart';
 import '../domain/storage_repository.dart';
@@ -71,7 +72,10 @@ class LocalStorageService implements StorageRepository {
   }
 
   @override
-  Future<CaptureSession> createSession(CaptureMode mode) async {
+  Future<CaptureSession> createSession(
+    CaptureMode mode, {
+    CaptureEnvironmentProfile profile = CaptureEnvironmentProfile.largeIndoor,
+  }) async {
     final root = await _ensureRoot();
     final now = DateTime.now().toUtc();
     final sessionId = FileNamingUtils.generateSessionId(now);
@@ -81,6 +85,7 @@ class LocalStorageService implements StorageRepository {
     final session = CaptureSession(
       id: sessionId,
       mode: mode,
+      profile: profile,
       createdAt: now,
       updatedAt: now,
       status: SessionStatus.capturing,
@@ -104,6 +109,12 @@ class LocalStorageService implements StorageRepository {
     CaptureRow row = CaptureRow.equator,
     double horizontalFovDeg = AppConstants.defaultHorizontalFovDeg,
     double verticalFovDeg = AppConstants.defaultVerticalFovDeg,
+    String cameraOrientation = 'portrait',
+    String fovSource = 'documented_fallback_54x68',
+    bool exposureLocked = false,
+    double? meanLuminance,
+    Map<String, dynamic> exposureInfo = const <String, dynamic>{},
+    double angularVelocityDegPerSec = 0.0,
   }) async {
     final root = await _ensureRoot();
     final session = await getSession(sessionId);
@@ -158,6 +169,12 @@ class LocalStorageService implements StorageRepository {
       row: row,
       horizontalFovDeg: horizontalFovDeg,
       verticalFovDeg: verticalFovDeg,
+      cameraOrientation: cameraOrientation,
+      fovSource: fovSource,
+      exposureLocked: exposureLocked,
+      meanLuminance: meanLuminance,
+      exposureInfo: exposureInfo,
+      angularVelocityDegPerSec: angularVelocityDegPerSec,
     );
 
     final updatedFrames = [...session.frames, frame]

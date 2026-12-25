@@ -1,4 +1,6 @@
-/// Capture modes supported in MAZPHERE Milestone 1.
+import 'capture_profile.dart';
+
+/// Capture modes supported in MAZPHERE.
 ///
 /// Only [multiRowSphere] targets full 360° × 180° spherical coverage.
 /// Single-row modes explicitly declare partial vertical coverage so the UI
@@ -9,7 +11,7 @@ enum CaptureMode {
     label: 'Wide Arc (180°)',
     shortLabel: '180° Arc',
     description:
-        'Single horizontal sweep across 180° (6 overlapping frames). Fast field verification; partial horizontal panorama only.',
+        'Single horizontal sweep across 180°. Target count adapts dynamically to the selected environment profile and camera FOV.',
     supportsFullSphereCoverage: false,
     expectedHorizontalCoverageDeg: 180.0,
     expectedVerticalCoverageDeg: 68.0,
@@ -19,7 +21,7 @@ enum CaptureMode {
     label: '360° Horizontal Ring',
     shortLabel: '360° Ring',
     description:
-        'Full 360° equator sweep (12 frames at 30° step, ~44% overlap). Covers horizon wraparound only; upper and lower sky/ground caps remain uncovered.',
+        'Full 360° equator sweep with profile-adaptive spacing (N = ceil(360 / step)). Covers horizon wraparound only; sky/ground caps remain uncovered.',
     supportsFullSphereCoverage: false,
     expectedHorizontalCoverageDeg: 360.0,
     expectedVerticalCoverageDeg: 68.0,
@@ -29,7 +31,7 @@ enum CaptureMode {
     label: 'Full 360° Multi-Row Sphere',
     shortLabel: 'Full Sphere',
     description:
-        'Multi-row spherical plan (26 frames: 12 equator, 6 upper +45°, 6 lower -45°, 1 zenith +85°, 1 nadir -85°). Targets full 2:1 equirectangular coverage.',
+        'Profile-configurable multi-row spherical plan (equator, upper, lower, zenith, nadir). Targets full 2:1 equirectangular coverage.',
     supportsFullSphereCoverage: true,
     expectedHorizontalCoverageDeg: 360.0,
     expectedVerticalCoverageDeg: 180.0,
@@ -63,8 +65,8 @@ enum CaptureMode {
 
 enum CaptureRow {
   equator('equator', 'Horizon (0°)'),
-  upper('upper', 'Upper (+45°)'),
-  lower('lower', 'Lower (-45°)'),
+  upper('upper', 'Upper Row'),
+  lower('lower', 'Lower Row'),
   zenith('zenith', 'Zenith (+85°)'),
   nadir('nadir', 'Nadir (-85°)');
 
@@ -119,6 +121,8 @@ class CaptureTarget {
 }
 
 /// Metadata for an immutable raw photograph captured during a session.
+/// Preserves Milestone 1 JSON keys while adding Milestone 1.1 orientation,
+/// FOV provenance, exposure telemetry, and stability diagnostics.
 class CapturedFrame {
   const CapturedFrame({
     required this.id,
@@ -135,6 +139,12 @@ class CapturedFrame {
     this.row = CaptureRow.equator,
     this.horizontalFovDeg = 54.0,
     this.verticalFovDeg = 68.0,
+    this.cameraOrientation = 'portrait',
+    this.fovSource = 'documented_fallback_54x68',
+    this.exposureLocked = false,
+    this.meanLuminance,
+    this.exposureInfo = const <String, dynamic>{},
+    this.angularVelocityDegPerSec = 0.0,
   });
 
   final String id;
@@ -151,6 +161,12 @@ class CapturedFrame {
   final CaptureRow row;
   final double horizontalFovDeg;
   final double verticalFovDeg;
+  final String cameraOrientation;
+  final String fovSource;
+  final bool exposureLocked;
+  final double? meanLuminance;
+  final Map<String, dynamic> exposureInfo;
+  final double angularVelocityDegPerSec;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -167,6 +183,12 @@ class CapturedFrame {
         'row': row.id,
         'horizontalFovDeg': horizontalFovDeg,
         'verticalFovDeg': verticalFovDeg,
+        'cameraOrientation': cameraOrientation,
+        'fovSource': fovSource,
+        'exposureLocked': exposureLocked,
+        'meanLuminance': meanLuminance,
+        'exposureInfo': exposureInfo,
+        'angularVelocityDegPerSec': angularVelocityDegPerSec,
       };
 
   factory CapturedFrame.fromJson(Map<String, dynamic> json) => CapturedFrame(
@@ -185,6 +207,20 @@ class CapturedFrame {
         horizontalFovDeg:
             (json['horizontalFovDeg'] as num?)?.toDouble() ?? 54.0,
         verticalFovDeg: (json['verticalFovDeg'] as num?)?.toDouble() ?? 68.0,
+        cameraOrientation: json['cameraOrientation'] as String? ??
+            (((json['width'] as num?)?.toInt() ?? 0) >
+                    ((json['height'] as num?)?.toInt() ?? 0)
+                ? 'landscape'
+                : 'portrait'),
+        fovSource:
+            json['fovSource'] as String? ?? 'documented_fallback_54x68',
+        exposureLocked: json['exposureLocked'] as bool? ?? false,
+        meanLuminance: (json['meanLuminance'] as num?)?.toDouble(),
+        exposureInfo: Map<String, dynamic>.from(
+          json['exposureInfo'] as Map? ?? const {},
+        ),
+        angularVelocityDegPerSec:
+            (json['angularVelocityDegPerSec'] as num?)?.toDouble() ?? 0.0,
       );
 }
 
@@ -205,7 +241,7 @@ enum SessionStatus {
   }
 }
 
-/// Persistent capture session tracking immutable raw frames and lifecycle state.
+/// Persistent capture session tracking immutable raw frames, capture profile, and lifecycle state.
 class CaptureSession {
   const CaptureSession({
     required this.id,
@@ -214,12 +250,14 @@ class CaptureSession {
     required this.updatedAt,
     required this.status,
     required this.frames,
+    this.profile = CaptureEnvironmentProfile.largeIndoor,
     this.outputPanoramaId,
     this.lastError,
   });
 
   final String id;
   final CaptureMode mode;
+  final CaptureEnvironmentProfile profile;
   final DateTime createdAt;
   final DateTime updatedAt;
   final SessionStatus status;
@@ -229,6 +267,7 @@ class CaptureSession {
 
   CaptureSession copyWith({
     CaptureMode? mode,
+    CaptureEnvironmentProfile? profile,
     DateTime? updatedAt,
     SessionStatus? status,
     List<CapturedFrame>? frames,
@@ -239,6 +278,7 @@ class CaptureSession {
     return CaptureSession(
       id: id,
       mode: mode ?? this.mode,
+      profile: profile ?? this.profile,
       createdAt: createdAt,
       updatedAt: updatedAt ?? DateTime.now().toUtc(),
       status: status ?? this.status,
@@ -251,6 +291,7 @@ class CaptureSession {
   Map<String, dynamic> toJson() => {
         'id': id,
         'mode': mode.id,
+        'profile': profile.id,
         'createdAt': createdAt.toUtc().toIso8601String(),
         'updatedAt': updatedAt.toUtc().toIso8601String(),
         'status': status.name,
@@ -262,6 +303,7 @@ class CaptureSession {
   factory CaptureSession.fromJson(Map<String, dynamic> json) => CaptureSession(
         id: json['id'] as String,
         mode: CaptureMode.fromId(json['mode'] as String? ?? ''),
+        profile: CaptureEnvironmentProfile.fromId(json['profile'] as String?),
         createdAt: DateTime.parse(json['createdAt'] as String),
         updatedAt: DateTime.parse(json['updatedAt'] as String),
         status: SessionStatus.fromName(json['status'] as String? ?? ''),

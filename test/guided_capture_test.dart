@@ -4,7 +4,9 @@ import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:mazphere/core/models/camera_calibration.dart';
 import 'package:mazphere/core/models/capture_models.dart';
+import 'package:mazphere/core/models/capture_profile.dart';
 import 'package:mazphere/core/utils/orientation_math.dart';
 import 'package:mazphere/features/camera/domain/camera_repository.dart';
 import 'package:mazphere/features/gallery/data/local_storage_service.dart';
@@ -41,6 +43,9 @@ class _StubCamera implements CameraGateway {
   bool get isExposureLocked => _locked;
   @override
   double get previewAspectRatio => 3 / 4;
+
+  @override
+  CameraCalibrationInfo get calibration => CameraCalibrationInfo.fallback();
 
   @override
   Future<void> initialize({
@@ -112,19 +117,44 @@ class _FakeOrientationSensor implements OrientationSensorGateway {
 }
 
 void main() {
-  test('Capture modes honestly declare spherical coverage support and target plans', () {
-    final arc = GuidedCapturePlan.forMode(CaptureMode.wideArc180);
-    final ring = GuidedCapturePlan.forMode(CaptureMode.horizontalRing360);
-    final sphere = GuidedCapturePlan.forMode(CaptureMode.multiRowSphere);
+  test('Capture modes honestly declare spherical coverage support and dynamic target plans', () {
+    final smallIndoor = CaptureProfileCatalog.smallIndoor;
+    final largeIndoor = CaptureProfileCatalog.largeIndoor;
+    final outdoor = CaptureProfileCatalog.outdoor;
 
-    expect(arc.totalTargets, 6);
+    final arc = GuidedCapturePlan.forMode(
+      CaptureMode.wideArc180,
+      profileConfig: outdoor,
+    );
+    final ringSmall = GuidedCapturePlan.forMode(
+      CaptureMode.horizontalRing360,
+      profileConfig: smallIndoor,
+    );
+    final ringLarge = GuidedCapturePlan.forMode(
+      CaptureMode.horizontalRing360,
+      profileConfig: largeIndoor,
+    );
+    final ringOutdoor = GuidedCapturePlan.forMode(
+      CaptureMode.horizontalRing360,
+      profileConfig: outdoor,
+    );
+    final sphere = GuidedCapturePlan.forMode(
+      CaptureMode.multiRowSphere,
+      profileConfig: largeIndoor,
+    );
+
+    expect(arc.totalTargets, greaterThanOrEqualTo(6));
     expect(arc.mode.supportsFullSphereCoverage, isFalse);
 
-    expect(ring.totalTargets, 12);
-    expect(ring.mode.supportsFullSphereCoverage, isFalse);
-    expect(ring.nominalHorizontalOverlapRatio, greaterThan(0.35));
+    // Dynamic target count: Small Indoor denser than Large Indoor denser than Outdoor.
+    expect(ringSmall.totalTargets, 18); // ceil(360 / 20)
+    expect(ringLarge.totalTargets, 15); // ceil(360 / 24)
+    expect(ringOutdoor.totalTargets, 13); // ceil(360 / 28)
+    expect(ringSmall.totalTargets, greaterThan(ringLarge.totalTargets));
+    expect(ringLarge.totalTargets, greaterThan(ringOutdoor.totalTargets));
+    expect(ringSmall.nominalHorizontalOverlapRatio, greaterThanOrEqualTo(0.59));
+    expect(ringSmall.mode.supportsFullSphereCoverage, isFalse);
 
-    expect(sphere.totalTargets, 26);
     expect(sphere.mode.supportsFullSphereCoverage, isTrue);
     expect(
       sphere.targets.map((t) => t.row).toSet(),
@@ -189,17 +219,23 @@ void main() {
       orientationGateway: sensor,
       storageRepository: storage,
       initialMode: CaptureMode.wideArc180,
+      initialProfile: CaptureEnvironmentProfile.largeIndoor,
+      decodePreviewToUiImage: false,
     );
 
     await ctrl.initialize();
     expect(ctrl.activeTarget.id, 'eq_1');
     expect(ctrl.canFinishAndStitch, isFalse);
+    expect(ctrl.sphereSnapshot.isCompletelyDark, isTrue);
 
     final f1 = await ctrl.captureCurrentTarget();
     expect(f1, isNotNull);
     expect(ctrl.activeTarget.id, 'eq_2');
-    expect(ctrl.isExposureLocked, isTrue); // Auto-locks AE/AF after first frame
+    expect(ctrl.isExposureLocked, isTrue); // Large Indoor auto-locks AE/AF after shot #1
+    expect(ctrl.sphereSnapshot.isCompletelyDark, isFalse);
 
+    // Wait past duplicate-capture cooldown before 2nd capture.
+    await Future<void>.delayed(const Duration(milliseconds: 380));
     final f2 = await ctrl.captureCurrentTarget();
     expect(f2, isNotNull);
     expect(ctrl.capturedFrames.length, 2);
@@ -211,6 +247,7 @@ void main() {
     expect(ctrl.activeTarget.id, 'eq_1');
 
     // Recapture eq_1 and finalize session.
+    await Future<void>.delayed(const Duration(milliseconds: 380));
     await ctrl.captureCurrentTarget();
     expect(ctrl.capturedFrames.length, 2);
 

@@ -5,16 +5,18 @@ import 'package:sensors_plus/sensors_plus.dart';
 
 import '../../../core/utils/orientation_math.dart';
 
-/// Instantaneous 3-axis smartphone orientation in panorama capture coordinates:
-/// - [yawDeg] in [0, 360): clockwise rotation around gravity (0° = session start).
+/// Instantaneous 3-axis smartphone orientation & angular motion speed:
+/// - [yawDeg] in [0, 360): clockwise rotation around world gravity (0° = session start).
 /// - [pitchDeg] in [-90, +90]: 0° = horizon, +90° = straight up (zenith), -90° = straight down (nadir).
 /// - [rollDeg] in [-180, +180]: 0° = level portrait orientation.
+/// - [angularVelocityDegPerSec]: smoothed 3D gyro rotation speed for stability gating.
 class DeviceOrientationReading {
   const DeviceOrientationReading({
     required this.yawDeg,
     required this.pitchDeg,
     required this.rollDeg,
     required this.timestamp,
+    this.angularVelocityDegPerSec = 0.0,
     this.isSensorLive = true,
   });
 
@@ -22,6 +24,7 @@ class DeviceOrientationReading {
   final double pitchDeg;
   final double rollDeg;
   final DateTime timestamp;
+  final double angularVelocityDegPerSec;
   final bool isSensorLive;
 
   static DeviceOrientationReading zero() => DeviceOrientationReading(
@@ -29,11 +32,12 @@ class DeviceOrientationReading {
         pitchDeg: 0,
         rollDeg: 0,
         timestamp: DateTime.now(),
+        angularVelocityDegPerSec: 0.0,
         isSensorLive: false,
       );
 }
 
-/// Abstract sensor interface so guided capture can be tested deterministically.
+/// Abstract sensor interface preserved cleanly for deterministic unit tests.
 abstract class OrientationSensorGateway {
   Stream<DeviceOrientationReading> get orientationStream;
   DeviceOrientationReading get latestReading;
@@ -42,11 +46,9 @@ abstract class OrientationSensorGateway {
   Future<void> stop();
 }
 
-/// Sensor-fusion orientation tracker combining accelerometer gravity vector
-/// (drift-free pitch & roll) with gyroscope angular integration (smooth relative yaw).
-///
-/// Using gyro-integrated relative yaw anchored at session start avoids severe
-/// indoor magnetic interference while maintaining responsive real-time guidance.
+/// High-rate (~50 Hz) sensor-fusion orientation tracker combining accelerometer
+/// gravity vector (drift-free pitch & roll) with gravity-projected gyroscope
+/// angular integration (roll- & pitch-compensated relative yaw) + live stability speed.
 class SensorsPlusOrientationService implements OrientationSensorGateway {
   final _controller = StreamController<DeviceOrientationReading>.broadcast();
 
@@ -57,6 +59,10 @@ class SensorsPlusOrientationService implements OrientationSensorGateway {
   double _yawDeg = 0.0;
   double _pitchDeg = 0.0;
   double _rollDeg = 0.0;
+  double _gxUp = 0.0;
+  double _gyUp = 1.0;
+  double _gzUp = 0.0;
+  double _smoothedAngularVelocityDegPerSec = 0.0;
   DateTime? _lastGyroTime;
   bool _running = false;
 
@@ -74,21 +80,17 @@ class SensorsPlusOrientationService implements OrientationSensorGateway {
 
     try {
       _accelSub = accelerometerEventStream(
-        samplingPeriod: SensorInterval.uiInterval,
+        samplingPeriod: SensorInterval.gameInterval,
       ).listen(
         _onAccelerometer,
-        onError: (_) {
-          // Device without accelerometer falls back cleanly to manual guidance.
-        },
+        onError: (_) {},
       );
 
       _gyroSub = gyroscopeEventStream(
-        samplingPeriod: SensorInterval.uiInterval,
+        samplingPeriod: SensorInterval.gameInterval,
       ).listen(
         _onGyroscope,
-        onError: (_) {
-          // Device without gyroscope falls back cleanly to manual shutter mode.
-        },
+        onError: (_) {},
       );
     } catch (_) {
       // Sensor streams unavailable on host / unsupported platform.
@@ -102,20 +104,31 @@ class SensorsPlusOrientationService implements OrientationSensorGateway {
     final norm = math.sqrt(ax * ax + ay * ay + az * az);
     if (norm < 1e-3) return;
 
-    // Portrait handheld camera frame:
-    // Phone upright facing horizon => ay ≈ +9.81, az ≈ 0, ax ≈ 0.
-    // Tilting camera UP toward sky => az becomes negative.
-    // Tilting camera DOWN toward ground => az becomes positive.
+    // Normalized gravity ("world up") vector expressed in device coordinates.
     final gx = ax / norm;
     final gy = ay / norm;
     final gz = az / norm;
 
-    final accelPitchDeg = math.atan2(-gz, math.sqrt(gx * gx + gy * gy)) *
-        OrientationMath.radToDeg;
-    final accelRollDeg = math.atan2(gx, gy) * OrientationMath.radToDeg;
+    const gAlpha = 0.20;
+    _gxUp = _gxUp * (1.0 - gAlpha) + gx * gAlpha;
+    _gyUp = _gyUp * (1.0 - gAlpha) + gy * gAlpha;
+    _gzUp = _gzUp * (1.0 - gAlpha) + gz * gAlpha;
+    final gNorm =
+        math.sqrt(_gxUp * _gxUp + _gyUp * _gyUp + _gzUp * _gzUp);
+    if (gNorm > 1e-3) {
+      _gxUp /= gNorm;
+      _gyUp /= gNorm;
+      _gzUp /= gNorm;
+    }
 
-    // Smooth low-pass complementary blend for stable HUD crosshair.
-    const alpha = 0.22;
+    final accelPitchDeg =
+        math.atan2(-_gzUp, math.sqrt(_gxUp * _gxUp + _gyUp * _gyUp)) *
+            OrientationMath.radToDeg;
+    final accelRollDeg =
+        math.atan2(_gxUp, _gyUp) * OrientationMath.radToDeg;
+
+    // Gentle complementary correction prevents gyro pitch drift while staying smooth.
+    const alpha = 0.14;
     _pitchDeg = OrientationMath.clampPitchDeg(
       _pitchDeg * (1.0 - alpha) + accelPitchDeg * alpha,
     );
@@ -127,19 +140,26 @@ class SensorsPlusOrientationService implements OrientationSensorGateway {
   void _onGyroscope(GyroscopeEvent event) {
     final now = DateTime.now();
     if (_lastGyroTime != null) {
-      final dtSec =
-          now.difference(_lastGyroTime!).inMicroseconds / 1000000.0;
-      if (dtSec > 0 && dtSec < 0.5) {
-        // Rotate clockwise around world vertical axis projects onto device Y & Z
-        // depending on phone pitch angle.
-        final pitchRad = _pitchDeg * OrientationMath.degToRad;
+      final dtSec = now.difference(_lastGyroTime!).inMicroseconds / 1000000.0;
+      if (dtSec > 0 && dtSec < 0.25) {
+        // Project 3D gyroscope rate directly onto measured world-up gravity axis
+        // so yaw integration remains accurate across arbitrary pitch AND roll angles.
         final yawRateRadPerSec =
-            -event.y * math.cos(pitchRad) + event.z * math.sin(pitchRad);
+            -(event.x * _gxUp + event.y * _gyUp + event.z * _gzUp);
         final deltaYawDeg = yawRateRadPerSec * dtSec * OrientationMath.radToDeg;
         _yawDeg = OrientationMath.normalizeYawDeg(_yawDeg + deltaYawDeg);
 
         final deltaPitchDeg = event.x * dtSec * OrientationMath.radToDeg;
         _pitchDeg = OrientationMath.clampPitchDeg(_pitchDeg + deltaPitchDeg);
+
+        final instSpeedDegPerSec = math.sqrt(
+              event.x * event.x + event.y * event.y + event.z * event.z,
+            ) *
+            OrientationMath.radToDeg;
+        _smoothedAngularVelocityDegPerSec =
+            _smoothedAngularVelocityDegPerSec * 0.65 +
+                instSpeedDegPerSec * 0.35;
+
         _emit(isLive: true);
       }
     }
@@ -152,6 +172,7 @@ class SensorsPlusOrientationService implements OrientationSensorGateway {
       pitchDeg: _pitchDeg,
       rollDeg: _rollDeg,
       timestamp: DateTime.now(),
+      angularVelocityDegPerSec: _smoothedAngularVelocityDegPerSec,
       isSensorLive: isLive,
     );
     if (!_controller.isClosed) {

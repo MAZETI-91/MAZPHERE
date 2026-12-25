@@ -329,6 +329,110 @@ class _PanoramaResultScreenState extends State<PanoramaResultScreen> {
 
             const SizedBox(height: 16),
 
+            // Per-Pair Overlap Diagnostics Card (Milestone 1.1 Task C)
+            if (meta.pairDiagnostics.isNotEmpty) ...[
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            'PAIRWISE OVERLAP DIAGNOSTICS',
+                            style: Theme.of(context).textTheme.labelSmall,
+                          ),
+                          const Spacer(),
+                          Text(
+                            '${meta.pairDiagnostics.where((d) => d.aligned).length}/${meta.pairDiagnostics.length} aligned · '
+                            '${meta.connectedComponentCount} graph comp.',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: MazphereColors.electricCyan,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ...meta.pairDiagnostics.take(12).map((d) {
+                        final catColor = d.aligned
+                            ? (d.category ==
+                                    OverlapDiagnosticCategory
+                                        .incorrectOrientationEstimate
+                                ? MazphereColors.warning
+                                : MazphereColors.success)
+                            : MazphereColors.danger;
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: MazphereColors.deepNavy.withValues(alpha: 0.6),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: catColor.withValues(alpha: 0.35),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      'Frame #${d.frameIndexA + 1} ↔ #${d.frameIndexB + 1}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: MazphereColors.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Align(
+                                        alignment: Alignment.centerRight,
+                                        child: MazphereStatusBadge(
+                                          label: d.category.label,
+                                          color: catColor,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Feat ${d.featuresA}/${d.featuresB} · '
+                                  'Match ${d.descriptorMatches} · '
+                                  'Inliers ${d.ransacInliers} (${(d.inlierRatio * 100).round()}%) · '
+                                  'Conf ${(d.estimatedOverlapConfidence * 100).round()}%',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: MazphereColors.textSecondary,
+                                  ),
+                                ),
+                                if (d.note.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    d.note,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: MazphereColors.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
+
             // Processing & Storage Metadata
             Card(
               child: Padding(
